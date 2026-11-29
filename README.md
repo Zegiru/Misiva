@@ -14,7 +14,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="Licencia MIT" src="https://img.shields.io/badge/licencia-MIT-5b3df5"></a>
   <img alt="Node.js 20.9+" src="https://img.shields.io/badge/node-%E2%89%A520.9-339933">
-  <img alt="Go 1.24+" src="https://img.shields.io/badge/Go-1.24+-00ADD8">
+  <img alt="Go 1.27+" src="https://img.shields.io/badge/Go-1.27+-00ADD8">
   <img alt="Next.js 16" src="https://img.shields.io/badge/Next.js-16-000000">
   <img alt="Electron 45" src="https://img.shields.io/badge/Electron-45-47848F">
   <img alt="Plataformas" src="https://img.shields.io/badge/escritorio-Linux%20%7C%20Windows%20%7C%20macOS-ff6b4a">
@@ -33,8 +33,8 @@
 - [Inicio rápido](#inicio-rápido)
 - [Ejecutar en desarrollo](#ejecutar-en-desarrollo)
 - [Compilar](#compilar)
-  - [Servidor propio con Docker](#servidor-propio-con-docker)
-  - [Versión web](#versión-web)
+  - [Despliegue en producción con Docker](#despliegue-en-producción-con-docker)
+  - [Versión web manual](#versión-web-manual)
   - [App de escritorio](#app-de-escritorio)
   - [Publicar una versión con GitHub Actions](#publicar-una-versión-con-github-actions)
 - [Cómo se usa](#cómo-se-usa)
@@ -100,7 +100,7 @@ backend rápido en **Go** con SQLite o PostgreSQL) o como app de escritorio sin 
 
 ## Inicio rápido
 
-**Requisitos:** [Node.js](https://nodejs.org/) 20.9 o superior (recomendado 22 LTS) y [Go](https://go.dev/) 1.24+ (para el backend de cuentas y MCP; opcional si solo usa el editor local en navegador).
+**Requisitos:** [Node.js](https://nodejs.org/) 20.9 o superior (recomendado 22 LTS) y [Go](https://go.dev/) 1.27+ (para el backend de cuentas y MCP; opcional si solo usa el editor local en navegador).
 
 ```bash
 git clone <url-del-repositorio> misiva
@@ -133,17 +133,23 @@ En desarrollo, las imágenes subidas se guardan en `storage/uploads/` y la base 
 
 ## Compilar
 
-### Servidor propio con Docker
+### Despliegue en producción con Docker
 
-El despliegue con Docker Compose levanta tres contenedores coordinados: **PostgreSQL 17**, **Backend en Go (`backend-go`)** y **Next.js (`misiva`)**.
+El archivo [`compose.yaml`](compose.yaml) despliega **PostgreSQL 17**, **Backend en Go (`backend-go`)** y **Next.js (`misiva`)** sobre redes internas aisladas (`db_net`, `api_net`, `web_net`), contenedores sin privilegios (`1001:1001`, `cap_drop: ALL`, `read_only` en Go), sondas de salud extremo a extremo (`/api/health?ready=1` y `-healthcheck`), límites de recursos y rotación automática de logs.
 
 ```bash
-cp .env.example .env
-# Edite .env y defina POSTGRES_PASSWORD y APP_ORIGIN.
+cp .env.production.example .env
+chmod 600 .env
+# Edite .env y defina POSTGRES_PASSWORD, APP_ORIGIN y MISIVA_DOMAIN.
+
+# Opción A: Con proxy inverso externo existente (Nginx / Traefik / Cloudflare en 127.0.0.1:3000)
 docker compose up -d --build
+
+# Opción B: Con HTTPS automático Let's Encrypt integrado (Caddy en puertos 80/443)
+docker compose --profile tls up -d --build
 ```
 
-Misiva quedará disponible en <http://127.0.0.1:3000>. Al abrirlo por primera vez, cree la cuenta inicial (administrador) desde **Registrarse**. Coloque Caddy, Traefik o nginx delante con HTTPS.
+Para respaldos de PostgreSQL y archivos subidos use `./scripts/backup-prod.sh`. Consulte la guía completa en **[docs/PRODUCCION_DOCKER.md](docs/PRODUCCION_DOCKER.md)** (incluye plantillas [`deploy/Caddyfile`](deploy/Caddyfile) y [`deploy/nginx.conf.example`](deploy/nginx.conf.example)).
 
 ### Versión web manual
 
@@ -201,8 +207,9 @@ Variables de entorno principales:
 | `MAILING_STORAGE_DIR` | Carpeta donde se guardan las imágenes subidas (`<dir>/uploads`).     | `./storage`            |
 | `PORT`, `HOSTNAME`    | Puerto e interfaz del servidor autónomo (`server.js`).               | `3000`, `0.0.0.0`      |
 | `MISIVA_SERVER_PROJECTS` | `1` guarda proyectos en el servidor (activo automáticamente con Go). | Automático con Go   |
-| `DATABASE_URL`        | Conexión PostgreSQL para producción/Docker.                          | Desactivado            |
-| `APP_ORIGIN`          | Origen público autorizado para operaciones de escritura y CORS.      | Host de la solicitud   |
+| `DATABASE_URL`        | Conexión PostgreSQL externa opcional (RDS, Supabase, Cloud SQL).     | Construida desde `POSTGRES_*` |
+| `APP_ORIGIN`          | Origen público HTTPS autorizado para escritura, cookies y CORS.      | Host de la solicitud   |
+| `MISIVA_DOMAIN`       | Dominio público para TLS automático cuando se usa `--profile tls`.   | `localhost`            |
 | `MISIVA_MCP_TOKEN`    | Token MCP para transporte `stdio` o modo local sin base de datos.    | Desactivado            |
 | `MISIVA_MCP_ALLOWED_ORIGINS` | Orígenes web adicionales permitidos en `/mcp`.               | Ninguno                |
 
@@ -216,7 +223,7 @@ En Misiva abra el botón de cuenta → **Acceso MCP**, elija los permisos (`proj
 {
   "mcpServers": {
     "misiva": {
-      "url": "http://localhost:3000/mcp",
+      "url": "https://misiva.ejemplo.com/mcp",
       "headers": {
         "Authorization": "Bearer <TOKEN_MCP_PERSONAL>"
       }
@@ -238,26 +245,28 @@ Consulte la referencia completa en **[docs/MCP.md](docs/MCP.md)**.
 - **[docs/ARQUITECTURA.md](docs/ARQUITECTURA.md)** — Diagnóstico del proyecto, diagrama de arquitectura híbrida y flujo entre Next.js, Go, Electron y MCP.
 - **[docs/BACKEND_GO.md](docs/BACKEND_GO.md)** — Referencia completa del backend en Go: seguridad Argon2id, esquema SQLite/PostgreSQL, bitácora de auditoría y todos los endpoints `/api/v1/*`.
 - **[docs/MCP.md](docs/MCP.md)** — Guía de integración MCP (Streamable HTTP y `stdio`), scopes, las 18 herramientas, recursos y prompts.
+- **[docs/PRODUCCION_DOCKER.md](docs/PRODUCCION_DOCKER.md)** — Despliegue endurecido en producción con Docker Compose, redes aisladas, HTTPS automático (Caddy / Nginx), sondas de salud y copias de seguridad.
 
 ## Arquitectura
 
 ```text
 backend/                   Backend independiente en Go (:8080)
-  cmd/server/main.go       Arranque HTTP y apagado ordenado
-  internal/config/         Configuración por entorno (SQLite / PostgreSQL)
+  cmd/server/main.go       Arranque HTTP, sonda -healthcheck y apagado ordenado
+  internal/config/         Configuración por entorno (SQLite / PostgreSQL seguro)
   internal/security/       Argon2id PHC, SHA-256 y tokens criptográficos
   internal/store/          Persistencia SQL unificada, rate limit y auditoría
   internal/server/         Endpoints REST /api/v1/*, middlewares y pruebas E2E
+deploy/                    Configuraciones de proxy inverso HTTPS (Caddyfile, Nginx)
 app/
   page.tsx                 Puerta de sesión y editor
   mcp/route.ts             Servidor MCP Streamable HTTP con CORS y scopes
-  api/                     Proxy/endpoints de sesión, perfil, usuarios, proyectos e imágenes
+  api/                     Endpoints de salud (/api/health), sesión, perfil, usuarios y proyectos
 components/editor/         Interfaz: lienzo, paneles, inspector, modales, editor de código
 components/auth/           Login, registro, gestión de perfil/sesiones, admin y acceso MCP
 lib/email/                 Modelo EmailDoc, compilador HTML/VML, plataformas y validador
 lib/mcp/server.ts          Definición de las 18 herramientas, 5 recursos y 3 prompts MCP
 lib/server/go-backend.ts   Puente HTTP Next.js <-> Go Backend
-scripts/                   Arranque en paralelo (dev-parallel.mjs), MCP stdio y Electron
+scripts/                   Arranque en paralelo, respaldo de producción, MCP stdio y Electron
 ```
 
 ## Solución de problemas

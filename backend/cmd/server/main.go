@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,7 +18,17 @@ import (
 )
 
 func main() {
+	healthProbe := flag.Bool("healthcheck", false, "Ejecuta sonda HTTP local contra /healthz y termina con código 0 o 1")
+	flag.Parse()
+
 	cfg := config.Load()
+
+	if *healthProbe {
+		if err := runHealthProbe(cfg.Port); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	st, err := store.Open(ctx, cfg.DBDriver, cfg.DatabaseURL, cfg.SQLitePath)
@@ -57,4 +69,18 @@ func main() {
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("[misiva-go] Error al cerrar conexiones: %v", err)
 	}
+}
+
+func runHealthProbe(port string) error {
+	client := &http.Client{Timeout: 3 * time.Second}
+	target := "http://" + net.JoinHostPort("127.0.0.1", port) + "/healthz"
+	resp, err := client.Get(target)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return errors.New("estado no saludable")
+	}
+	return nil
 }

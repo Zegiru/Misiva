@@ -1,54 +1,177 @@
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
+    shm_size: 128mb
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_DB: "${POSTGRES_DB:-misiva}"
       POSTGRES_USER: "${POSTGRES_USER:-misiva}"
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD en .env}"
+      TZ: "${TZ:-UTC}"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    networks:
+      - db_net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-misiva} -d ${POSTGRES_DB:-misiva}"]
-      interval: 5s
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
       timeout: 5s
       retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "${POSTGRES_CPU_LIMIT:-1.0}"
+          memory: "${POSTGRES_MEM_LIMIT:-512M}"
+    logging: *default-logging
 
   backend-go:
-    build: ./backend
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        GO_VERSION: "${GO_VERSION:-1.27}"
+    image: misiva-backend-go:${IMAGE_TAG:-latest}
     restart: unless-stopped
+    stop_grace_period: 15s
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
       GO_HOST: "0.0.0.0"
       GO_PORT: "8080"
       DB_DRIVER: "postgres"
-      DATABASE_URL: "postgresql://${POSTGRES_USER:-misiva}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-misiva}?sslmode=disable"
+      DATABASE_URL: "${DATABASE_URL:-}"
+      POSTGRES_HOST: "${POSTGRES_HOST:-postgres}"
+      POSTGRES_PORT: "${POSTGRES_PORT:-5432}"
+      POSTGRES_DB: "${POSTGRES_DB:-misiva}"
+      POSTGRES_USER: "${POSTGRES_USER:-misiva}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD en .env}"
+      POSTGRES_SSLMODE: "${POSTGRES_SSLMODE:-disable}"
       APP_ORIGIN: "${APP_ORIGIN:-}"
-      CORS_ALLOWED_ORIGINS: "${APP_ORIGIN:-http://localhost:3000}"
+      CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:-${APP_ORIGIN:-http://localhost:3000}}"
+      SESSION_DAYS: "${SESSION_DAYS:-30}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-}"
+      TZ: "${TZ:-UTC}"
     depends_on:
       postgres:
         condition: service_healthy
+    networks:
+      - db_net
+      - api_net
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
+      test: ["CMD", "/app/misiva-backend", "-healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "${GO_CPU_LIMIT:-1.0}"
+          memory: "${GO_MEM_LIMIT:-256M}"
+    logging: *default-logging
 
   misiva:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        NODE_VERSION: "${NODE_VERSION:-22}"
+    image: misiva-web:${IMAGE_TAG:-latest}
     restart: unless-stopped
+    stop_grace_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
-      - "127.0.0.1:3000:3000"
+      - "${MISIVA_BIND_IP:-127.0.0.1}:${MISIVA_PORT:-3000}:3000"
     environment:
+      NODE_ENV: "production"
       MISIVA_SERVER_PROJECTS: "1"
       GO_BACKEND_URL: "http://backend-go:8080"
-      MISIVA_MCP_ALLOWED_ORIGINS: "${MISIVA_MCP_ALLOWED_ORIGINS:-}"
       APP_ORIGIN: "${APP_ORIGIN:-}"
+      MISIVA_MCP_ALLOWED_ORIGINS: "${MISIVA_MCP_ALLOWED_ORIGINS:-}"
+      TZ: "${TZ:-UTC}"
     volumes:
       - misiva_data:/data
     depends_on:
       backend-go:
         condition: service_healthy
+    networks:
+      - api_net
+      - web_net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/health?ready=1').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "${WEB_CPU_LIMIT:-1.5}"
+          memory: "${WEB_MEM_LIMIT:-512M}"
+    logging: *default-logging
+
+  # Proxy inverso opcional con HTTPS automático (Let's Encrypt + HTTP/2 + HTTP/3).
+  # Actívelo con: docker compose --profile tls up -d --build
+  caddy:
+    image: caddy:2-alpine
+    profiles:
+      - tls
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      MISIVA_DOMAIN: "${MISIVA_DOMAIN:-localhost}"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      misiva:
+        condition: service_healthy
+    networks:
+      - web_net
+    logging: *default-logging
+
+networks:
+  db_net:
+    driver: bridge
+    internal: true
+  api_net:
+    driver: bridge
+    internal: true
+  web_net:
+    driver: bridge
 
 volumes:
-  misiva_data:
   postgres_data:
+  misiva_data:
+  caddy_data:
+  caddy_config:

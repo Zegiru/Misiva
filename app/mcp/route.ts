@@ -4,23 +4,38 @@ import { sameSecret, userFromApiToken } from "@/lib/server/auth";
 import { databaseEnabled } from "@/lib/server/db";
 import { goBackendEnabled, verifyGoMcpToken } from "@/lib/server/go-backend";
 
+const normalizeOrigin = (value: string | undefined | null) => (value ?? "").trim().replace(/\/+$/, "");
+
 function allowedOriginsSet() {
-  return new Set(
-    (process.env.MISIVA_MCP_ALLOWED_ORIGINS ?? "")
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean),
-  );
+  const items = (process.env.MISIVA_MCP_ALLOWED_ORIGINS ?? "")
+    .split(",")
+    .map((item) => normalizeOrigin(item))
+    .filter(Boolean);
+  const appOrigin = normalizeOrigin(process.env.APP_ORIGIN);
+  if (appOrigin) items.push(appOrigin);
+  return new Set(items);
+}
+
+function isOriginAllowed(request: Request, rawOrigin: string | null): boolean {
+  if (!rawOrigin) return true;
+  const origin = normalizeOrigin(rawOrigin);
+  const allowed = allowedOriginsSet();
+  if (allowed.has("*") || allowed.has(origin)) return true;
+  if (origin === normalizeOrigin(new URL(request.url).origin)) return true;
+
+  const proto = (request.headers.get("x-forwarded-proto") ?? "").split(",")[0].trim();
+  const host = (request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "").split(",")[0].trim();
+  if (proto && host && origin.toLowerCase() === `${proto}://${host}`.toLowerCase()) {
+    return true;
+  }
+  return false;
 }
 
 function corsHeaders(request: Request): Record<string, string> {
   const origin = request.headers.get("origin");
-  if (!origin) return {};
-  const allowed = allowedOriginsSet();
-  const sameOrigin = origin === new URL(request.url).origin;
-  if (!sameOrigin && !allowed.has(origin) && !allowed.has("*")) return {};
+  if (!origin || !isOriginAllowed(request, origin)) return {};
   return {
-    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Origin": normalizeOrigin(origin),
     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID",
     "Access-Control-Expose-Headers": "MCP-Protocol-Version, Mcp-Session-Id",
@@ -42,8 +57,7 @@ export async function OPTIONS(request: Request) {
 async function mcp(request: Request) {
   const cors = corsHeaders(request);
   const origin = request.headers.get("origin");
-  const allowed = allowedOriginsSet();
-  if (origin && origin !== new URL(request.url).origin && !allowed.has(origin) && !allowed.has("*")) {
+  if (origin && !isOriginAllowed(request, origin)) {
     return Response.json({ error: "Origen no permitido." }, { status: 403 });
   }
 

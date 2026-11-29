@@ -1,6 +1,8 @@
 package config
 
 import (
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -26,6 +28,11 @@ func Load() Config {
 	port := firstNonEmpty(os.Getenv("GO_PORT"), os.Getenv("PORT"), "8080")
 	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
 	driver := strings.ToLower(strings.TrimSpace(os.Getenv("DB_DRIVER")))
+
+	if dbURL == "" && (driver == "postgres" || strings.TrimSpace(os.Getenv("POSTGRES_HOST")) != "" || strings.TrimSpace(os.Getenv("PGHOST")) != "") {
+		dbURL = buildPostgresURLFromEnv()
+	}
+
 	if driver == "" {
 		if dbURL != "" {
 			driver = "postgres"
@@ -48,9 +55,9 @@ func Load() Config {
 		sqlitePath = filepath.Join(storageDir, "misiva.db")
 	}
 
-	appOrigin := strings.TrimSpace(os.Getenv("APP_ORIGIN"))
+	appOrigin := normalizeOrigin(os.Getenv("APP_ORIGIN"))
 	rawOrigins := os.Getenv("CORS_ALLOWED_ORIGINS")
-	origins := parseCSV(rawOrigins)
+	origins := parseOriginsCSV(rawOrigins)
 	if appOrigin != "" && !contains(origins, appOrigin) {
 		origins = append(origins, appOrigin)
 	}
@@ -81,7 +88,44 @@ func Load() Config {
 }
 
 func (c Config) Addr() string {
-	return c.Host + ":" + c.Port
+	return net.JoinHostPort(c.Host, c.Port)
+}
+
+// buildPostgresURLFromEnv construye una URL PostgreSQL escapando de forma segura
+// caracteres especiales en contraseñas generadas con openssl (ej. '/', '+', '=', '@', '#').
+func buildPostgresURLFromEnv() string {
+	pgHost := firstNonEmpty(os.Getenv("POSTGRES_HOST"), os.Getenv("PGHOST"))
+	if pgHost == "" {
+		return ""
+	}
+	pgPort := firstNonEmpty(os.Getenv("POSTGRES_PORT"), os.Getenv("PGPORT"), "5432")
+	pgUser := firstNonEmpty(os.Getenv("POSTGRES_USER"), os.Getenv("PGUSER"), "misiva")
+	pgPass := firstNonEmpty(os.Getenv("POSTGRES_PASSWORD"), os.Getenv("PGPASSWORD"))
+	pgDB := firstNonEmpty(os.Getenv("POSTGRES_DB"), os.Getenv("PGDATABASE"), "misiva")
+	sslMode := firstNonEmpty(os.Getenv("POSTGRES_SSLMODE"), os.Getenv("PGSSLMODE"))
+	if sslMode == "" {
+		if os.Getenv("DATABASE_SSL") == "1" {
+			sslMode = "require"
+		} else {
+			sslMode = "disable"
+		}
+	}
+
+	q := url.Values{}
+	q.Set("sslmode", sslMode)
+
+	u := &url.URL{
+		Scheme:   "postgresql",
+		User:     url.UserPassword(pgUser, pgPass),
+		Host:     net.JoinHostPort(pgHost, pgPort),
+		Path:     "/" + strings.TrimPrefix(pgDB, "/"),
+		RawQuery: q.Encode(),
+	}
+	return u.String()
+}
+
+func normalizeOrigin(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
 func firstNonEmpty(values ...string) string {
@@ -93,14 +137,14 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func parseCSV(raw string) []string {
+func parseOriginsCSV(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
 	parts := strings.Split(raw, ",")
 	out := make([]string, 0, len(parts))
 	for _, p := range parts {
-		t := strings.TrimSpace(p)
+		t := normalizeOrigin(p)
 		if t != "" && !contains(out, t) {
 			out = append(out, t)
 		}

@@ -1,0 +1,26 @@
+{$MISIVA_DOMAIN:localhost} {
+	encode zstd gzip
+
+	request_body {
+		max_size 10MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# El transporte Streamable HTTP / SSE de MCP requiere respuesta inmediata sin buffering.
+	@mcp path /mcp /mcp/*
+	handle @mcp {
+		reverse_proxy misiva:3000 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		reverse_proxy misiva:3000
+	}
+}

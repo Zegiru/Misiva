@@ -33,7 +33,7 @@ func New(cfg config.Config, st store.Store) *Server {
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.withRecover(s.withLogging(s.withCORS(s.mux)))
+	return s.withRecover(s.withSecurityHeaders(s.withLogging(s.withCORS(s.mux))))
 }
 
 func (s *Server) registerRoutes() {
@@ -134,10 +134,16 @@ func readJSON(r *http.Request, maxBytes int64, dst any) error {
 	return nil
 }
 
+func firstForwardedValue(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	return strings.TrimSpace(strings.Split(raw, ",")[0])
+}
+
 func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		parts := strings.Split(xff, ",")
-		return strings.TrimSpace(parts[0])
+	if xff := firstForwardedValue(r.Header.Get("X-Forwarded-For")); xff != "" {
+		return xff
 	}
 	if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
 		return xrip
@@ -153,7 +159,7 @@ func (s *Server) isSecureRequest(r *http.Request) bool {
 	if s.cfg.CookieSecure {
 		return true
 	}
-	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	if strings.EqualFold(firstForwardedValue(r.Header.Get("X-Forwarded-Proto")), "https") {
 		return true
 	}
 	return r.TLS != nil
@@ -191,7 +197,7 @@ func (s *Server) trustedMutation(r *http.Request) bool {
 	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
 		return false
 	}
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
 	if origin == "" {
 		return true
 	}
@@ -207,11 +213,20 @@ func (s *Server) trustedMutation(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+	fwdHost := firstForwardedValue(r.Header.Get("X-Forwarded-Host"))
 	if fwdHost == "" {
 		fwdHost = r.Host
 	}
 	return fwdHost == "" || strings.EqualFold(u.Host, fwdHost)
+}
+
+func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) withCORS(next http.Handler) http.Handler {
@@ -220,7 +235,7 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 		allowedSet[strings.ToLower(o)] = true
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
 		if origin != "" && allowedSet[strings.ToLower(origin)] {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")

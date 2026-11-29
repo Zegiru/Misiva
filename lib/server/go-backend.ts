@@ -3,6 +3,8 @@ import "server-only";
 import type { Project } from "@/lib/email/types";
 import type { SafeUser } from "./auth";
 
+const UPSTREAM_TIMEOUT_MS = 15_000;
+
 export interface GoVerifiedMcpToken {
   valid: boolean;
   tokenId: string;
@@ -47,7 +49,7 @@ export function authContextFromRequest(request: Request): GoAuthContext {
 
 /**
  * Reenvía una petición desde un Route Handler de Next.js al backend en Go,
- * preservando cookies de sesión, cabeceras de cliente y respuestas Set-Cookie.
+ * preservando cookies de sesión, cabeceras de proxy inverso y respuestas Set-Cookie.
  */
 export async function proxyToGoBackend(
   request: Request,
@@ -61,10 +63,23 @@ export async function proxyToGoBackend(
 
   const method = init?.method ?? request.method;
   const headers = new Headers();
-  const forwardNames = ["cookie", "authorization", "content-type", "user-agent", "x-forwarded-for", "x-forwarded-proto"];
+  const forwardNames = [
+    "cookie",
+    "authorization",
+    "content-type",
+    "user-agent",
+    "x-forwarded-for",
+    "x-real-ip",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+  ];
   for (const name of forwardNames) {
     const val = request.headers.get(name);
     if (val) headers.set(name, val);
+  }
+  if (!headers.has("x-forwarded-host")) {
+    const host = request.headers.get("host");
+    if (host) headers.set("x-forwarded-host", host);
   }
 
   const hasBody = method !== "GET" && method !== "HEAD";
@@ -77,6 +92,7 @@ export async function proxyToGoBackend(
       headers,
       body: hasBody ? body : undefined,
       cache: "no-store",
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
   } catch {
     return Response.json(
@@ -112,6 +128,7 @@ export async function verifyGoMcpToken(rawToken: string): Promise<GoVerifiedMcpT
       method: "POST",
       headers: { Authorization: `Bearer ${rawToken}` },
       cache: "no-store",
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
     if (!res.ok) return null;
     const data = (await res.json()) as GoVerifiedMcpToken;
@@ -128,6 +145,7 @@ export async function getGoRequestUser(request: Request): Promise<(SafeUser & { 
     const res = await fetch(`${base}/api/v1/auth/session`, {
       headers: buildAuthHeaders(authContextFromRequest(request)),
       cache: "no-store",
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
     if (!res.ok) return null;
     const data = (await res.json()) as { authenticated?: boolean; user?: (SafeUser & { company?: string }) | null };
@@ -141,6 +159,7 @@ export async function goListProjects(auth: GoAuthContext): Promise<Project[]> {
   const res = await fetch(`${goBackendUrl()}/api/v1/projects`, {
     headers: buildAuthHeaders(auth),
     cache: "no-store",
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
   });
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: string };
@@ -154,6 +173,7 @@ export async function goGetProject(id: string, auth: GoAuthContext): Promise<Pro
   const res = await fetch(`${goBackendUrl()}/api/v1/projects/${encodeURIComponent(id)}`, {
     headers: buildAuthHeaders(auth),
     cache: "no-store",
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
   });
   if (res.status === 404) return null;
   if (!res.ok) {
@@ -177,6 +197,7 @@ export async function goSaveProject(
       ...(expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}),
     }),
     cache: "no-store",
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
   });
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: string };
@@ -191,6 +212,7 @@ export async function goDeleteProject(id: string, auth: GoAuthContext): Promise<
     method: "DELETE",
     headers: buildAuthHeaders(auth),
     cache: "no-store",
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
   });
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: string };
@@ -204,6 +226,7 @@ export async function goListAssets(auth: GoAuthContext): Promise<{ name: string;
   const res = await fetch(`${goBackendUrl()}/api/v1/assets`, {
     headers: buildAuthHeaders(auth),
     cache: "no-store",
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
   });
   if (!res.ok) return [];
   const data = (await res.json()) as { assets?: { name: string; size: number; mediaType: string }[] };
@@ -219,6 +242,7 @@ export async function goRegisterAsset(
     headers: buildAuthHeaders(auth, { "Content-Type": "application/json" }),
     body: JSON.stringify(asset),
     cache: "no-store",
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
   });
 }
 
@@ -227,6 +251,7 @@ export async function goDeleteAsset(name: string, auth: GoAuthContext): Promise<
     method: "DELETE",
     headers: buildAuthHeaders(auth),
     cache: "no-store",
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
   });
   return res.ok;
 }

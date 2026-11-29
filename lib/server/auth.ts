@@ -31,6 +31,8 @@ export type ApiTokenInfo = {
 const localUser: SafeUser = { id: "local", name: "Usuario local", email: "local@misiva", role: "admin" };
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const randomToken = (bytes = 32) => randomBytes(bytes).toString("base64url");
+const normalizeOrigin = (value: string | undefined | null) => (value ?? "").trim().replace(/\/+$/, "");
+const firstHeaderValue = (value: string | null) => (value ? value.split(",")[0].trim() : "");
 
 export function authRequired() {
   return goBackendEnabled() || databaseEnabled();
@@ -102,7 +104,12 @@ export async function requireRequestUser(request: Request) {
 }
 
 function secureRequest(request: Request) {
-  return (process.env.APP_ORIGIN || "").startsWith("https://") || request.headers.get("x-forwarded-proto") === "https" || new URL(request.url).protocol === "https:";
+  const proto = firstHeaderValue(request.headers.get("x-forwarded-proto")).toLowerCase();
+  return (
+    normalizeOrigin(process.env.APP_ORIGIN).toLowerCase().startsWith("https://") ||
+    proto === "https" ||
+    new URL(request.url).protocol === "https:"
+  );
 }
 
 export function sessionCookie(token: string, expires: Date, request: Request) {
@@ -116,12 +123,16 @@ export function expiredSessionCookie(request: Request) {
 export function trustedMutation(request: Request) {
   const fetchSite = request.headers.get("sec-fetch-site");
   if (fetchSite === "cross-site") return false;
-  const origin = request.headers.get("origin");
+  const origin = normalizeOrigin(request.headers.get("origin"));
   if (!origin) return true;
-  const expected = process.env.APP_ORIGIN;
-  if (expected) return origin === expected;
-  const forwardedHost = request.headers.get("x-forwarded-host") ?? request.headers.get("host");
-  return !forwardedHost || new URL(origin).host === forwardedHost;
+  const expected = normalizeOrigin(process.env.APP_ORIGIN);
+  if (expected) return origin.toLowerCase() === expected.toLowerCase();
+  const forwardedHost = firstHeaderValue(request.headers.get("x-forwarded-host")) || firstHeaderValue(request.headers.get("host"));
+  try {
+    return !forwardedHost || new URL(origin).host.toLowerCase() === forwardedHost.toLowerCase();
+  } catch {
+    return false;
+  }
 }
 
 export async function createApiToken(
@@ -183,7 +194,7 @@ export function sameSecret(received: string, expected: string) {
 
 export async function allowAuthAttempt(scope: string, request: Request, identity: string, max: number) {
   if (!databaseEnabled()) return true;
-  const ip = (request.headers.get("x-forwarded-for") ?? "unknown").split(",")[0].trim();
+  const ip = firstHeaderValue(request.headers.get("x-forwarded-for")) || firstHeaderValue(request.headers.get("x-real-ip")) || "unknown";
   const key = digest(`${scope}:${ip}:${identity}`);
   return transaction(async (client) => {
     const current = await client.query<{ attempts: number; window_started_at: Date; blocked_until: Date | null }>("SELECT attempts, window_started_at, blocked_until FROM auth_attempts WHERE key_hash = $1 FOR UPDATE", [key]);
@@ -209,6 +220,6 @@ export async function allowAuthAttempt(scope: string, request: Request, identity
 
 export async function clearAuthAttempts(scope: string, request: Request, identity: string) {
   if (!databaseEnabled()) return;
-  const ip = (request.headers.get("x-forwarded-for") ?? "unknown").split(",")[0].trim();
+  const ip = firstHeaderValue(request.headers.get("x-forwarded-for")) || firstHeaderValue(request.headers.get("x-real-ip")) || "unknown";
   await query("DELETE FROM auth_attempts WHERE key_hash = $1", [digest(`${scope}:${ip}:${identity}`)]);
 }
