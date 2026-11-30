@@ -14,7 +14,8 @@ func TestLoadBuildsSafePostgresURLWithSpecialChars(t *testing.T) {
 	t.Setenv("POSTGRES_PASSWORD", "aB3/x9+kLm==@#%:")
 	t.Setenv("POSTGRES_DB", "misiva_prod")
 	t.Setenv("POSTGRES_SSLMODE", "disable")
-	t.Setenv("APP_ORIGIN", "https://misiva.ejemplo.com/")
+	t.Setenv("APP_ORIGIN", "")
+	t.Setenv("SERVICE_URL_MISIVA_3000", "https://misiva.ejemplo.com/,https://www.misiva.ejemplo.com/")
 
 	cfg := Load()
 	if cfg.DBDriver != "postgres" {
@@ -23,8 +24,11 @@ func TestLoadBuildsSafePostgresURLWithSpecialChars(t *testing.T) {
 	if cfg.AppOrigin != "https://misiva.ejemplo.com" {
 		t.Fatalf("esperaba APP_ORIGIN sin barra final, obtuvo %q", cfg.AppOrigin)
 	}
+	if !contains(cfg.AllowedOrigins, "https://www.misiva.ejemplo.com") {
+		t.Fatalf("esperaba segundo dominio de Coolify en AllowedOrigins: %v", cfg.AllowedOrigins)
+	}
 	if !cfg.CookieSecure {
-		t.Fatalf("esperaba CookieSecure=true cuando APP_ORIGIN usa https://")
+		t.Fatalf("esperaba CookieSecure=true cuando SERVICE_URL_MISIVA_3000 usa https://")
 	}
 
 	parsed, err := url.Parse(cfg.DatabaseURL)

@@ -34,6 +34,20 @@ const randomToken = (bytes = 32) => randomBytes(bytes).toString("base64url");
 const normalizeOrigin = (value: string | undefined | null) => (value ?? "").trim().replace(/\/+$/, "");
 const firstHeaderValue = (value: string | null) => (value ? value.split(",")[0].trim() : "");
 
+export function configuredAppOrigins(): string[] {
+  const raw =
+    process.env.APP_ORIGIN ||
+    process.env.COOLIFY_PUBLIC_URL ||
+    process.env.SERVICE_URL_MISIVA_3000 ||
+    process.env.SERVICE_URL_MISIVA ||
+    process.env.COOLIFY_URL ||
+    "";
+  return raw
+    .split(",")
+    .map((item) => normalizeOrigin(item))
+    .filter(Boolean);
+}
+
 export function authRequired() {
   return goBackendEnabled() || databaseEnabled();
 }
@@ -105,11 +119,8 @@ export async function requireRequestUser(request: Request) {
 
 function secureRequest(request: Request) {
   const proto = firstHeaderValue(request.headers.get("x-forwarded-proto")).toLowerCase();
-  return (
-    normalizeOrigin(process.env.APP_ORIGIN).toLowerCase().startsWith("https://") ||
-    proto === "https" ||
-    new URL(request.url).protocol === "https:"
-  );
+  const hasHttpsOrigin = configuredAppOrigins().some((item) => item.toLowerCase().startsWith("https://"));
+  return hasHttpsOrigin || proto === "https" || new URL(request.url).protocol === "https:";
 }
 
 export function sessionCookie(token: string, expires: Date, request: Request) {
@@ -125,8 +136,10 @@ export function trustedMutation(request: Request) {
   if (fetchSite === "cross-site") return false;
   const origin = normalizeOrigin(request.headers.get("origin"));
   if (!origin) return true;
-  const expected = normalizeOrigin(process.env.APP_ORIGIN);
-  if (expected) return origin.toLowerCase() === expected.toLowerCase();
+  const expectedList = configuredAppOrigins();
+  if (expectedList.length > 0) {
+    return expectedList.some((item) => item.toLowerCase() === origin.toLowerCase());
+  }
   const forwardedHost = firstHeaderValue(request.headers.get("x-forwarded-host")) || firstHeaderValue(request.headers.get("host"));
   try {
     return !forwardedHost || new URL(origin).host.toLowerCase() === forwardedHost.toLowerCase();

@@ -15,7 +15,7 @@ services:
     environment:
       POSTGRES_DB: "${POSTGRES_DB:-misiva}"
       POSTGRES_USER: "${POSTGRES_USER:-misiva}"
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD en .env}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-${SERVICE_PASSWORD_64_POSTGRES:?Defina POSTGRES_PASSWORD en .env}}"
       TZ: "${TZ:-UTC}"
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -59,9 +59,10 @@ services:
       POSTGRES_PORT: "${POSTGRES_PORT:-5432}"
       POSTGRES_DB: "${POSTGRES_DB:-misiva}"
       POSTGRES_USER: "${POSTGRES_USER:-misiva}"
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD en .env}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-${SERVICE_PASSWORD_64_POSTGRES:?Defina POSTGRES_PASSWORD en .env}}"
       POSTGRES_SSLMODE: "${POSTGRES_SSLMODE:-disable}"
       APP_ORIGIN: "${APP_ORIGIN:-}"
+      COOLIFY_PUBLIC_URL: "${SERVICE_URL_MISIVA_3000:-}"
       CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:-${APP_ORIGIN:-http://localhost:3000}}"
       SESSION_DAYS: "${SESSION_DAYS:-30}"
       COOKIE_SECURE: "${COOKIE_SECURE:-}"
@@ -105,6 +106,7 @@ services:
       MISIVA_SERVER_PROJECTS: "1"
       GO_BACKEND_URL: "http://backend-go:8080"
       APP_ORIGIN: "${APP_ORIGIN:-}"
+      COOLIFY_PUBLIC_URL: "${SERVICE_URL_MISIVA_3000:-}"
       MISIVA_MCP_ALLOWED_ORIGINS: "${MISIVA_MCP_ALLOWED_ORIGINS:-}"
       TZ: "${TZ:-UTC}"
     volumes:

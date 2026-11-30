@@ -1,24 +1,25 @@
-# Guía de Despliegue en Producción con Docker y Docker Compose
+# Guía de Despliegue en Producción con Docker, Docker Compose y Coolify
 
-Este documento describe la arquitectura de contenedores de **Misiva**, las medidas de seguridad de producción implementadas y los procedimientos operativos de despliegue, proxy inverso HTTPS, monitoreo y copias de seguridad.
+Este documento describe la arquitectura de contenedores de **Misiva**, las medidas de seguridad de producción implementadas y los procedimientos operativos de despliegue (tanto en **Coolify** como en **VPS tradicional**), proxy inverso HTTPS, monitoreo y copias de seguridad.
 
 ---
 
 ## 1. Arquitectura de Contenedores y Segmentación de Red
 
-El archivo [`compose.yaml`](../compose.yaml) orquesta los servicios aplicando **segmentación de red de confianza cero (*zero-trust*)**:
+Los archivos [`compose.yaml`](../compose.yaml) y [`compose.coolify.yaml`](../compose.coolify.yaml) orquestan los servicios aplicando **segmentación de red de confianza cero (*zero-trust*)**:
 
 ```text
 Internet (HTTPS :443 / :80)
         │
         ▼
 ┌───────────────────────────────────────────────────────────┐
-│ Proxy Inverso: Caddy (--profile tls) o Nginx / Traefik    │
+│ Proxy Inverso: Coolify (Traefik) / Caddy / Nginx          │
 └───────────────────────────┬───────────────────────────────┘
-                            │ Red `web_net`
+                            │ Red externa del proxy
                             ▼
 ┌───────────────────────────────────────────────────────────┐
 │ Servicio `misiva` (Next.js 16 Standalone + MCP /mcp)      │
+│  • Puerto interno 3000 (SERVICE_URL_MISIVA_3000)          │
 │  • Usuario sin privilegios (1001:1001) + tini (PID 1)     │
 │  • Volumen persistente: misiva_data (/data/uploads)       │
 │  • Sonda: GET /api/health?ready=1                         │
@@ -40,41 +41,44 @@ Internet (HTTPS :443 / :80)
 └───────────────────────────────────────────────────────────┘
 ```
 
-### Mejoras clave para producción
+---
 
-1. **Imágenes multi-etapa mínimas y rápidas**:
-   - [`Dockerfile`](../Dockerfile) omite la descarga de binarios de escritorio de Electron (`ELECTRON_SKIP_BINARY_DOWNLOAD=1`), reduciendo más de 100 MB y acelerando compilaciones CI/CD, empaquetando únicamente `.next/standalone`, `.next/static` y `public`.
-   - [`backend/Dockerfile`](../backend/Dockerfile) soporta compilación multi-arquitectura (`linux/amd64` y `linux/arm64`) con `CGO_ENABLED=0`, `-trimpath` y `-ldflags="-s -w"`, produciendo un binario estático ligero con su propia sonda `-healthcheck`.
-   - [`.dockerignore`](../.dockerignore) y [`backend/.dockerignore`](../backend/.dockerignore) aíslan los contextos de compilación para evitar transferir artefactos locales, binarios o secretos.
-2. **Endurecimiento de contenedores**:
-   - Ejecución bajo UID/GID `1001:1001` (`misiva`), nunca `root`.
-   - Proceso init [`tini`](https://github.com/krallin/tini) en ambos contenedores para manejo limpio de señales `SIGTERM` en despliegues y recolección de subprocesos.
-   - `security_opt: ["no-new-privileges:true"]` en todos los servicios y `cap_drop: ["ALL"]` en `misiva` y `backend-go`.
-   - Sistema de archivos raíz en modo solo lectura (`read_only: true`) para `backend-go`.
-3. **Contraseñas seguras sin errores de URL**:
-   - El backend en Go construye el DSN de PostgreSQL mediante `net/url.UserPassword` a partir de `POSTGRES_*`, por lo que las claves generadas con `openssl rand -base64 32` que contienen `/`, `+`, `=`, `@` o `#` funcionan directamente sin codificación manual.
-4. **Control de recursos y rotación de logs**:
-   - Rotación automática `json-file` (`max-size: 10m`, `max-file: 5`) para evitar llenar el disco del VPS.
-   - Límites de CPU y memoria configurables desde `.env` (`POSTGRES_MEM_LIMIT`, `GO_MEM_LIMIT`, `WEB_MEM_LIMIT`).
+## 2. Despliegue en Coolify (Detección Automática de Dominio y Base de Datos)
+
+El proyecto incluye **[`compose.coolify.yaml`](../compose.coolify.yaml)** diseñado específicamente siguiendo las *Magic Environment Variables* oficiales de Coolify v4+:
+
+- **`${SERVICE_URL_MISIVA_3000}`**: le indica a Coolify que el servicio público se llama **`misiva`** y escucha en el puerto interno **`3000`**. Coolify habilita automáticamente el campo **Domains (Misiva)** en su interfaz, genera un subdominio temporal si tienes wildcard configurado, enruta Traefik/Caddy con certificado SSL automático hacia `misiva:3000` e inyecta la URL resultante en `APP_ORIGIN` y `CORS_ALLOWED_ORIGINS` tanto en Next.js como en Go (soportando incluso varios dominios separados por comas).
+- **`${SERVICE_PASSWORD_64_POSTGRES}`**: hace que Coolify genere y guarde automáticamente una contraseña aleatoria de 64 caracteres compartida entre `postgres` y `backend-go`, sin tener que crear secretos a mano.
+- **`expose: ["3000"]` (sin `ports:`)**: evita publicar puertos en el host del servidor, previniendo conflictos de puertos con otras apps de Coolify y permitiendo redespliegues limpios.
+
+### Pasos exactos en Coolify
+
+1. En Coolify, haga clic en **+ New Resource** → **Public / Private Repository (Git)**.
+2. Seleccione su repositorio y en **Build Pack** elija **Docker Compose**.
+3. En **Docker Compose Location**, escriba:
+   ```text
+   /compose.coolify.yaml
+   ```
+   *(Nota: [`/compose.yaml`](../compose.yaml) también incluye las variables mágicas de respaldo, pero `/compose.coolify.yaml` es el recomendado porque no expone puertos en el host).*
+4. Haga clic en **Reload Compose File** (si ya había cargado uno antes).
+5. Verá automáticamente en la pestaña **General → Domains for Misiva** un campo de dominio ya vinculado al puerto `:3000`:
+   - Escriba su dominio con `https://` (sin barra final), por ejemplo: `https://misiva.tudominio.com` *(no hace falta añadir `:3000` al final porque `_3000` ya está declarado en `SERVICE_URL_MISIVA_3000`, aunque si su versión de Coolify muestra `:3000` puede mantener `https://misiva.tudominio.com:3000`)*.
+6. Pulse **Save** y luego **Deploy**.
+
+¡Listo! No necesita crear manualmente `POSTGRES_PASSWORD` ni `APP_ORIGIN`.
 
 ---
 
-## 2. Preparación del Entorno (`.env`)
+## 3. Despliegue en Servidor VPS Propio (Sin Coolify)
 
-En el servidor de producción:
+En el servidor Linux de producción:
 
 ```bash
 cp .env.production.example .env
 chmod 600 .env
 ```
 
-Genere una contraseña criptográfica para PostgreSQL:
-
-```bash
-openssl rand -base64 32
-```
-
-Edite `.env` y ajuste al menos:
+Genere una contraseña criptográfica para PostgreSQL (`openssl rand -base64 32`) y edite `.env`:
 
 ```dotenv
 APP_ORIGIN=https://misiva.tudominio.com
@@ -82,62 +86,25 @@ MISIVA_DOMAIN=misiva.tudominio.com
 POSTGRES_PASSWORD=<clave-generada>
 ```
 
-> **Importante:** No incluya barra final `/` en `APP_ORIGIN` (aunque el backend la normaliza automáticamente por seguridad). Al usar `https://`, las cookies `misiva_session` se emiten automáticamente con los atributos `HttpOnly; Secure; SameSite=Lax`.
+### Opción A — VPS limpio con HTTPS automático integrado (Caddy)
 
-Valide la configuración interpolada antes de construir:
-
-```bash
-docker compose config
-```
-
----
-
-## 3. Opciones de Despliegue
-
-### Opción A — Servidor VPS limpio con HTTPS automático integrado (Caddy)
-
-Si el servidor tiene los puertos `80` y `443` libres y el registro DNS `A`/`AAAA` de `MISIVA_DOMAIN` ya apunta a la IP del servidor:
+Si los puertos `80` y `443` están libres y el DNS `A`/`AAAA` apunta al servidor:
 
 ```bash
 docker compose --profile tls up -d --build
 ```
 
-Esto levanta `postgres` → `backend-go` → `misiva` → `caddy`:
-- Obtiene y renueva certificados TLS Let's Encrypt automáticamente.
-- Habilita HTTP/2, HTTP/3 (QUIC) y compresión `zstd`/`gzip`.
-- Desactiva el *buffering* en `/mcp` (`flush_interval -1` en [`deploy/Caddyfile`](../deploy/Caddyfile)) para que el transporte **Streamable HTTP / SSE** de MCP responda en tiempo real.
-
-### Opción B — Servidor con Nginx, Traefik, Cloudflare Tunnel, Coolify o Dokploy existente
-
-Si ya opera un proxy inverso en el host, ejecute el stack estándar (que publica únicamente en loopback `127.0.0.1:3000`):
+### Opción B — Servidor con Nginx o Traefik propio en el host
 
 ```bash
 docker compose up -d --build
 ```
 
-Use como plantilla [`deploy/nginx.conf.example`](../deploy/nginx.conf.example) para reenviar el tráfico hacia `http://127.0.0.1:3000`. Asegúrese de:
-1. Enviar las cabeceras `X-Forwarded-Proto`, `X-Forwarded-Host` y `X-Forwarded-For`.
-2. Desactivar `proxy_buffering off;` en la ruta `/mcp`.
-
-### Opción C — Base de datos PostgreSQL gestionada externa (RDS, Cloud SQL, Supabase, Neon)
-
-Si desea usar un clúster PostgreSQL externo con SSL obligatorio, defina en `.env`:
-
-```dotenv
-DATABASE_URL=postgresql://usuario:clave@host-externo:5432/misiva?sslmode=require
-```
+Use [`deploy/nginx.conf.example`](../deploy/nginx.conf.example) como plantilla hacia `http://127.0.0.1:3000` (manteniendo `proxy_buffering off;` en `/mcp`).
 
 ---
 
 ## 4. Verificación y Sondas de Salud (*Healthchecks*)
-
-Compruebe el estado de los contenedores:
-
-```bash
-docker compose ps
-```
-
-Todos los servicios deben aparecer como `healthy`. Puede inspeccionar los endpoints diagnósticos:
 
 | Endpoint | Servicio | Descripción |
 | :--- | :--- | :--- |
@@ -146,58 +113,22 @@ Todos los servicios deben aparecer como `healthy`. Puede inspeccionar los endpoi
 | `GET /mcp` *(navegador)* | `misiva` (MCP) | Confirma que el servidor MCP v0.2 está listo y reporta `authBackend: "go"`. |
 | `/app/misiva-backend -healthcheck` | `backend-go` (interno) | Sonda CLI interna usada por Docker para validar `/healthz` y latencia SQL. |
 
-Prueba rápida desde el servidor:
-
-```bash
-curl -fsS http://127.0.0.1:3000/api/health?ready=1
-```
-
-### Creación del primer administrador
-
-1. Abra `https://misiva.tudominio.com` en el navegador.
-2. Regístrese con su correo corporativo y una contraseña de al menos 12 caracteres.
-3. **La primera cuenta registrada recibe automáticamente el rol `admin`**. Desde el menú de cuenta podrá administrar usuarios, revisar sesiones activas y emitir tokens personales para clientes MCP (`https://misiva.tudominio.com/mcp`).
-
 ---
 
 ## 5. Copias de Seguridad y Restauración
 
-### Ejecutar respaldo (PostgreSQL + imágenes subidas)
-
-El repositorio incluye [`scripts/backup-prod.sh`](../scripts/backup-prod.sh), que genera un volcado comprimido consistente (`pg_dump -Fc`) y empaqueta el volumen `/data` con limpieza automática de respaldos antiguos (14 días por defecto):
+Ejecute [`scripts/backup-prod.sh`](../scripts/backup-prod.sh) para respaldar PostgreSQL (`pg_dump -Fc`) y el volumen `/data`:
 
 ```bash
 ./scripts/backup-prod.sh ./backups
 ```
 
-Puede automatizarlo en `crontab -e` todos los días a las 03:00 UTC:
-
-```cron
-0 3 * * * cd /opt/misiva && ./scripts/backup-prod.sh /opt/misiva/backups >> /var/log/misiva-backup.log 2>&1
-```
-
-### Restaurar desde un respaldo
+Restauración:
 
 ```bash
-# 1. Restaurar base de datos PostgreSQL
 cat ./backups/misiva-postgres-FECHA.dump | docker compose exec -T postgres \
   pg_restore -U misiva -d misiva --clean --if-exists
 
-# 2. Restaurar imágenes subidas
 cat ./backups/misiva-media-FECHA.tar.gz | docker compose exec -T misiva \
   tar -xzf - -C /data
 ```
-
----
-
-## 6. Actualización en Producción
-
-Para desplegar una nueva versión del código manteniendo intactos los volúmenes de datos (`postgres_data` y `misiva_data`):
-
-```bash
-git pull origin main
-docker compose up -d --build --remove-orphans
-docker image prune -f
-```
-
-*(Si utiliza el perfil TLS con Caddy, añada `--profile tls` al comando `docker compose`).*

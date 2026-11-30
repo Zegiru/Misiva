@@ -1,6 +1,6 @@
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { createMisivaMcpServer } from "@/lib/mcp/server";
-import { sameSecret, userFromApiToken } from "@/lib/server/auth";
+import { configuredAppOrigins, sameSecret, userFromApiToken } from "@/lib/server/auth";
 import { databaseEnabled } from "@/lib/server/db";
 import { goBackendEnabled, verifyGoMcpToken } from "@/lib/server/go-backend";
 
@@ -11,17 +11,18 @@ function allowedOriginsSet() {
     .split(",")
     .map((item) => normalizeOrigin(item))
     .filter(Boolean);
-  const appOrigin = normalizeOrigin(process.env.APP_ORIGIN);
-  if (appOrigin) items.push(appOrigin);
-  return new Set(items);
+  for (const appOrigin of configuredAppOrigins()) {
+    items.push(appOrigin);
+  }
+  return new Set(items.map((item) => item.toLowerCase()));
 }
 
 function isOriginAllowed(request: Request, rawOrigin: string | null): boolean {
   if (!rawOrigin) return true;
   const origin = normalizeOrigin(rawOrigin);
   const allowed = allowedOriginsSet();
-  if (allowed.has("*") || allowed.has(origin)) return true;
-  if (origin === normalizeOrigin(new URL(request.url).origin)) return true;
+  if (allowed.has("*") || allowed.has(origin.toLowerCase())) return true;
+  if (origin.toLowerCase() === normalizeOrigin(new URL(request.url).origin).toLowerCase()) return true;
 
   const proto = (request.headers.get("x-forwarded-proto") ?? "").split(",")[0].trim();
   const host = (request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "").split(",")[0].trim();

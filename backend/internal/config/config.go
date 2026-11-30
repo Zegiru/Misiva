@@ -55,11 +55,26 @@ func Load() Config {
 		sqlitePath = filepath.Join(storageDir, "misiva.db")
 	}
 
-	appOrigin := normalizeOrigin(os.Getenv("APP_ORIGIN"))
-	rawOrigins := os.Getenv("CORS_ALLOWED_ORIGINS")
-	origins := parseOriginsCSV(rawOrigins)
-	if appOrigin != "" && !contains(origins, appOrigin) {
-		origins = append(origins, appOrigin)
+	// Soporta APP_ORIGIN explícito y variables mágicas de plataformas como Coolify
+	// (incluso cuando Coolify inyecta varios dominios separados por comas).
+	rawAppOrigins := firstNonEmpty(
+		os.Getenv("APP_ORIGIN"),
+		os.Getenv("COOLIFY_PUBLIC_URL"),
+		os.Getenv("SERVICE_URL_MISIVA_3000"),
+		os.Getenv("SERVICE_URL_MISIVA"),
+		os.Getenv("COOLIFY_URL"),
+	)
+	appOriginsList := parseOriginsCSV(rawAppOrigins)
+	appOrigin := ""
+	if len(appOriginsList) > 0 {
+		appOrigin = appOriginsList[0]
+	}
+
+	origins := parseOriginsCSV(os.Getenv("CORS_ALLOWED_ORIGINS"))
+	for _, ao := range appOriginsList {
+		if !contains(origins, ao) {
+			origins = append(origins, ao)
+		}
 	}
 	for _, local := range []string{"http://localhost:3000", "http://127.0.0.1:3000"} {
 		if !contains(origins, local) {
@@ -72,7 +87,13 @@ func Load() Config {
 		sessionDays = v
 	}
 
-	cookieSecure := strings.HasPrefix(strings.ToLower(appOrigin), "https://") || os.Getenv("COOKIE_SECURE") == "1"
+	cookieSecure := os.Getenv("COOKIE_SECURE") == "1"
+	for _, ao := range appOriginsList {
+		if strings.HasPrefix(strings.ToLower(ao), "https://") {
+			cookieSecure = true
+			break
+		}
+	}
 
 	return Config{
 		Host:           host,
