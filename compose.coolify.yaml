@@ -66,8 +66,6 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-      args:
-        GO_VERSION: "${GO_VERSION:-1.27.1}"
     restart: unless-stopped
     stop_grace_period: 15s
     read_only: true
@@ -109,8 +107,6 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      args:
-        NODE_VERSION: "${NODE_VERSION:-22}"
     restart: unless-stopped
     stop_grace_period: 15s
     security_opt:

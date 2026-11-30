@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 ARG NODE_VERSION=22
 
-FROM node:${NODE_VERSION}-alpine AS dependencies
+FROM node:${NODE_VERSION:-22}-alpine AS dependencies
 WORKDIR /app
 # Evita descargar binarios de escritorio de Electron (~100 MB+) en compilaciones de servidor.
 ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1 \
@@ -9,7 +9,7 @@ ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1 \
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 
-FROM node:${NODE_VERSION}-alpine AS builder
+FROM node:${NODE_VERSION:-22}-alpine AS builder
 WORKDIR /app
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1
@@ -17,7 +17,7 @@ COPY --from=dependencies /app/node_modules ./node_modules
 COPY . .
 RUN npm run build
 
-FROM node:${NODE_VERSION}-alpine AS runner
+FROM node:${NODE_VERSION:-22}-alpine AS runner
 LABEL org.opencontainers.image.title="Misiva Web & MCP" \
       org.opencontainers.image.description="Editor visual de correos HTML y servidor MCP (Next.js standalone)" \
       org.opencontainers.image.vendor="Zegiru Labs"
