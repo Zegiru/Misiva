@@ -34,7 +34,13 @@ services:
     networks:
       - db_net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      # Comprueba la conexión TCP con las mismas credenciales que usa Go.
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$${POSTGRES_PASSWORD}" PGCONNECT_TIMEOUT=3
+          psql -X -w -h postgres -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+          -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null
       interval: 10s
       timeout: 5s
       retries: 10

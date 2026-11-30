@@ -80,6 +80,11 @@ Para probar desde una red privada, puedes definir `MISIVA_BIND_IP` con la IP del
 | `GET /api/health?ready=1` | `misiva` → `backend-go` | Sonda de disponibilidad (*readiness*): verifica conexión activa entre Next.js, Go y PostgreSQL (`200` o `503`). |
 | `GET /mcp` *(navegador)* | `misiva` (MCP) | Confirma que el servidor MCP v0.2 está listo y reporta `authBackend: "go"`. |
 | `/app/misiva-backend -healthcheck` | `backend-go` (interno) | Sonda CLI interna usada por Docker para validar `/healthz` y latencia SQL. |
+| `SELECT 1` por TCP | `postgres` (interno) | Verifica el acceso a la base de datos con el usuario y la contraseña configurados antes de iniciar Go. |
+
+Si Coolify marca `backend-go` como `unhealthy`, abre los **Runtime Logs** del servicio. La línea `Error iniciando almacenamiento` identifica el fallo de conexión o migración. Si falla la sonda de `postgres`, en el servidor puedes consultar su salida con `docker inspect --format '{{range .State.Health.Log}}{{println .Output}}{{end}}' <contenedor-postgres>`.
+
+Si aparece `password authentication failed` con un volumen existente, restaura en Coolify el valor de `SERVICE_PASSWORD_64_POSTGRES` que corresponde al usuario de esa base o actualiza la contraseña del rol con una sesión de administración. PostgreSQL solo aplica su contraseña de inicialización al crear la base en un volumen vacío. Conserva el volumen para preservar los datos.
 
 ---
 
