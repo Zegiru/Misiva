@@ -34,17 +34,26 @@ services:
     networks:
       - db_net
     healthcheck:
-      # Comprueba la conexión TCP con las mismas credenciales que usa Go.
+      # pg_isready por TCP local (127.0.0.1): no depende del DNS interno, de la
+      # contraseña ni del escape `$$` (que Coolify no siempre respeta). Usar TCP
+      # en vez del socket evita marcar "healthy" al servidor temporal de initdb,
+      # que solo escucha por socket Unix durante la primera inicialización.
       test:
-        - CMD-SHELL
-        - >-
-          PGPASSWORD="$${POSTGRES_PASSWORD}" PGCONNECT_TIMEOUT=3
-          psql -X -w -h postgres -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
-          -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null
-      interval: 10s
+        - CMD
+        - pg_isready
+        - -q
+        - -h
+        - 127.0.0.1
+        - -p
+        - "5432"
+        - -U
+        - "${POSTGRES_USER:-misiva}"
+        - -d
+        - "${POSTGRES_DB:-misiva}"
+      interval: 5s
       timeout: 5s
-      retries: 10
-      start_period: 15s
+      retries: 20
+      start_period: 30s
     logging: *default-logging
 
   backend-go:
@@ -87,7 +96,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 10s
+      start_period: 30s
     logging: *default-logging
 
   misiva:

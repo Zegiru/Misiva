@@ -14,6 +14,7 @@ docs
 *.log
 *.tsbuildinfo
 bun.lock
+bun.lockb
 .DS_Store
 .env*
 Dockerfile*
