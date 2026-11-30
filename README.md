@@ -135,19 +135,18 @@ En desarrollo, las imágenes subidas se guardan en `storage/uploads/` y la base 
 
 ### Despliegue en producción con Docker
 
-El archivo [`compose.yaml`](compose.yaml) despliega **PostgreSQL 17**, **Backend en Go (`backend-go`)** y **Next.js (`misiva`)** sobre redes internas aisladas (`db_net`, `api_net`, `web_net`), contenedores sin privilegios (`1001:1001`, `cap_drop: ALL`, `read_only` en Go), sondas de salud extremo a extremo (`/api/health?ready=1` y `-healthcheck`), límites de recursos y rotación automática de logs.
+**Coolify.** Crea una aplicación Docker Compose desde Git, carga [`/compose.coolify.yaml`](compose.coolify.yaml) y asigna el dominio al servicio `misiva` con puerto interno `3000`. Coolify gestiona HTTPS y genera la contraseña de PostgreSQL.
+
+**Docker Compose en tu propio servidor.** Copia la plantilla de entorno, define una contraseña de PostgreSQL y arranca el proyecto:
 
 ```bash
 cp .env.production.example .env
 chmod 600 .env
-# Edite .env y defina POSTGRES_PASSWORD, APP_ORIGIN y MISIVA_DOMAIN.
-
-# Opción A: Con proxy inverso externo existente (Nginx / Traefik / Cloudflare en 127.0.0.1:3000)
+# Edite .env y defina POSTGRES_PASSWORD.
 docker compose up -d --build
-
-# Opción B: Con HTTPS automático Let's Encrypt integrado (Caddy en puertos 80/443)
-docker compose --profile tls up -d --build
 ```
+
+Misiva queda disponible en `http://127.0.0.1:3000` en el servidor. Para publicar con HTTPS, configura `APP_ORIGIN` con tu URL pública y usa tu proxy inverso o activa el perfil Caddy con `MISIVA_DOMAIN` y `docker compose --profile tls up -d --build`.
 
 Para respaldos de PostgreSQL y archivos subidos use `./scripts/backup-prod.sh`. Consulte la guía completa en **[docs/PRODUCCION_DOCKER.md](docs/PRODUCCION_DOCKER.md)** (incluye plantillas [`deploy/Caddyfile`](deploy/Caddyfile) y [`deploy/nginx.conf.example`](deploy/nginx.conf.example)).
 

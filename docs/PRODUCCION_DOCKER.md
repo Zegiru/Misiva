@@ -24,7 +24,7 @@ Internet (HTTPS :443 / :80)
 │  • Volumen persistente: misiva_data (/data/uploads)       │
 │  • Sonda: GET /api/health?ready=1                         │
 └───────────────────────────┬───────────────────────────────┘
-                            │ Red `api_net` (internal: true)
+                            │ Red de servicios
                             ▼
 ┌───────────────────────────────────────────────────────────┐
 │ Servicio `backend-go` (Go puro CGO_ENABLED=0, :8080)      │
@@ -43,64 +43,32 @@ Internet (HTTPS :443 / :80)
 
 ---
 
-## 2. Despliegue en Coolify (Detección Automática de Dominio y Base de Datos)
+## 2. Despliegue en Coolify
 
-El proyecto incluye **[`compose.coolify.yaml`](../compose.coolify.yaml)** diseñado específicamente siguiendo las *Magic Environment Variables* oficiales de Coolify v4+:
+1. Crea una aplicación desde el repositorio Git. Elige **Docker Compose**, deja la raíz del repositorio como directorio base y carga `/compose.coolify.yaml`.
+2. Usa el modo administrado de Compose de Coolify. Si la aplicación ya existía, pulsa **Reload Compose File** para cargar la definición nueva.
+3. En **Domains**, selecciona el servicio `misiva` y el puerto interno `3000`. Usa el dominio generado por Coolify si ya lo tienes disponible. Para un dominio propio, apunta el DNS al servidor y permite tráfico entrante en los puertos TCP `80` y `443`. Si tu versión de Coolify usa un solo campo, escribe `https://misiva.tudominio.com:3000`.
+4. Guarda y pulsa **Deploy**. Abre `https://misiva.tudominio.com` en el navegador y comprueba `/api/health?ready=1`.
 
-- **`${SERVICE_URL_MISIVA_3000}`**: le indica a Coolify que el servicio público se llama **`misiva`** y escucha en el puerto interno **`3000`**. Coolify habilita automáticamente el campo **Domains (Misiva)** en su interfaz, genera un subdominio temporal si tienes wildcard configurado, enruta Traefik/Caddy con certificado SSL automático hacia `misiva:3000` e inyecta la URL resultante en `APP_ORIGIN` y `CORS_ALLOWED_ORIGINS` tanto en Next.js como en Go (soportando incluso varios dominios separados por comas).
-- **`${SERVICE_PASSWORD_64_POSTGRES}`**: hace que Coolify genere y guarde automáticamente una contraseña aleatoria de 64 caracteres compartida entre `postgres` y `backend-go`, sin tener que crear secretos a mano.
-- **`expose: ["3000"]` (sin `ports:`)**: evita publicar puertos en el host del servidor, previniendo conflictos de puertos con otras apps de Coolify y permitiendo redespliegues limpios.
+La declaración `SERVICE_URL_MISIVA_3000` en `misiva` asocia su dominio al puerto interno. Coolify genera la contraseña de PostgreSQL y conserva su valor entre despliegues. Solo `misiva` recibe tráfico del proxy.
 
-### Pasos exactos en Coolify
+Si ya tienes un despliegue con datos, conserva el recurso de Coolify y su contraseña de PostgreSQL al recargar el Compose.
 
-1. En Coolify, haga clic en **+ New Resource** → **Public / Private Repository (Git)**.
-2. Seleccione su repositorio y en **Build Pack** elija **Docker Compose**.
-3. En **Docker Compose Location**, escriba:
-   ```text
-   /compose.coolify.yaml
-   ```
-   *(Nota: [`/compose.yaml`](../compose.yaml) también incluye las variables mágicas de respaldo, pero `/compose.coolify.yaml` es el recomendado porque no expone puertos en el host).*
-4. Haga clic en **Reload Compose File** (si ya había cargado uno antes).
-5. Verá automáticamente en la pestaña **General → Domains for Misiva** un campo de dominio ya vinculado al puerto `:3000`:
-   - Escriba su dominio con `https://` (sin barra final), por ejemplo: `https://misiva.tudominio.com` *(no hace falta añadir `:3000` al final porque `_3000` ya está declarado en `SERVICE_URL_MISIVA_3000`, aunque si su versión de Coolify muestra `:3000` puede mantener `https://misiva.tudominio.com:3000`)*.
-6. Pulse **Save** y luego **Deploy**.
-
-¡Listo! No necesita crear manualmente `POSTGRES_PASSWORD` ni `APP_ORIGIN`.
-
----
-
-## 3. Despliegue en Servidor VPS Propio (Sin Coolify)
-
-En el servidor Linux de producción:
+## 3. Docker Compose en tu propio servidor
 
 ```bash
 cp .env.production.example .env
 chmod 600 .env
-```
-
-Genere una contraseña criptográfica para PostgreSQL (`openssl rand -base64 32`) y edite `.env`:
-
-```dotenv
-APP_ORIGIN=https://misiva.tudominio.com
-MISIVA_DOMAIN=misiva.tudominio.com
-POSTGRES_PASSWORD=<clave-generada>
-```
-
-### Opción A — VPS limpio con HTTPS automático integrado (Caddy)
-
-Si los puertos `80` y `443` están libres y el DNS `A`/`AAAA` apunta al servidor:
-
-```bash
-docker compose --profile tls up -d --build
-```
-
-### Opción B — Servidor con Nginx o Traefik propio en el host
-
-```bash
+# Define POSTGRES_PASSWORD en .env con el resultado de openssl rand -base64 32.
 docker compose up -d --build
 ```
 
-Use [`deploy/nginx.conf.example`](../deploy/nginx.conf.example) como plantilla hacia `http://127.0.0.1:3000` (manteniendo `proxy_buffering off;` en `/mcp`).
+Abre `http://127.0.0.1:3000` desde el servidor. Para servir por HTTPS configura `APP_ORIGIN=https://misiva.tudominio.com` y elige una opción:
+
+- **Caddy integrado.** Apunta el DNS al servidor, deja libres los puertos TCP 80 y 443, define `MISIVA_DOMAIN=misiva.tudominio.com` en `.env` y ejecuta `docker compose --profile tls up -d --build`.
+- **Proxy propio.** Apunta el proxy a `http://127.0.0.1:3000`. La plantilla [nginx.conf.example](../deploy/nginx.conf.example) incluye la configuración de `/mcp`.
+
+Para probar desde una red privada, puedes definir `MISIVA_BIND_IP` con la IP del servidor en esa red y abrir `http://IP_DEL_SERVIDOR:3000`.
 
 ---
 

@@ -5,7 +5,7 @@
 #
 # Qué detecta Coolify automáticamente al importar este archivo:
 #   1. Dominio público + puerto interno 3000 en el servicio `misiva`
-#      gracias a `${SERVICE_URL_MISIVA_3000}` (sin mapear `ports:` al host).
+#      gracias a `SERVICE_URL_MISIVA_3000` (sin mapear `ports:` al host).
 #   2. Contraseña aleatoria persistente de 64 caracteres para PostgreSQL y Go
 #      gracias a `${SERVICE_PASSWORD_64_POSTGRES}`.
 # =============================================================================
@@ -46,7 +46,7 @@ services:
       context: ./backend
       dockerfile: Dockerfile
       args:
-        GO_VERSION: "${GO_VERSION:-1.27}"
+        GO_VERSION: "${GO_VERSION:-1.27.1}"
     restart: unless-stopped
     stop_grace_period: 15s
     read_only: true
@@ -67,8 +67,7 @@ services:
       POSTGRES_USER: "${POSTGRES_USER:-misiva}"
       POSTGRES_PASSWORD: "${SERVICE_PASSWORD_64_POSTGRES}"
       POSTGRES_SSLMODE: "${POSTGRES_SSLMODE:-disable}"
-      APP_ORIGIN: "${SERVICE_URL_MISIVA_3000}"
-      CORS_ALLOWED_ORIGINS: "${SERVICE_URL_MISIVA_3000}"
+      COOLIFY_PUBLIC_URL: "${SERVICE_URL_MISIVA_3000}"
       SESSION_DAYS: "${SESSION_DAYS:-30}"
       TZ: "${TZ:-UTC}"
     depends_on:
@@ -76,7 +75,7 @@ services:
         condition: service_healthy
     networks:
       - db_net
-      - api_net
+      - default
     healthcheck:
       test: ["CMD", "/app/misiva-backend", "-healthcheck"]
       interval: 10s
@@ -103,7 +102,8 @@ services:
       NODE_ENV: "production"
       MISIVA_SERVER_PROJECTS: "1"
       GO_BACKEND_URL: "http://backend-go:8080"
-      APP_ORIGIN: "${SERVICE_URL_MISIVA_3000}"
+      SERVICE_URL_MISIVA_3000: /
+      COOLIFY_PUBLIC_URL: "${SERVICE_URL_MISIVA_3000}"
       MISIVA_MCP_ALLOWED_ORIGINS: "${MISIVA_MCP_ALLOWED_ORIGINS:-}"
       TZ: "${TZ:-UTC}"
     volumes:
@@ -111,28 +111,10 @@ services:
     depends_on:
       backend-go:
         condition: service_healthy
-    networks:
-      - api_net
-      - default
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "node",
-          "-e",
-          "fetch('http://127.0.0.1:3000/api/health?ready=1').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
-        ]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 20s
     logging: *default-logging
 
 networks:
   db_net:
-    driver: bridge
-    internal: true
-  api_net:
     driver: bridge
     internal: true
 
