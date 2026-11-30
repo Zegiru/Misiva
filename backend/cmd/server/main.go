@@ -7,8 +7,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -30,11 +33,9 @@ func main() {
 		os.Exit(0)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	st, err := store.Open(ctx, cfg.DBDriver, cfg.DatabaseURL, cfg.SQLitePath)
-	cancel()
+	st, err := openStoreWithRetry(cfg)
 	if err != nil {
-		log.Fatalf("[misiva-go] Error iniciando almacenamiento (%s): %v", cfg.DBDriver, err)
+		log.Fatalf("[misiva-go] Error iniciando almacenamiento (%s -> %s): %v", cfg.DBDriver, describeDatabaseURL(cfg.DatabaseURL), err)
 	}
 	defer func() { _ = st.Close() }()
 
@@ -69,6 +70,57 @@ func main() {
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("[misiva-go] Error al cerrar conexiones: %v", err)
 	}
+}
+
+// openStoreWithRetry reintenta la conexión inicial con backoff. En orquestadores
+// (Docker Compose, Coolify) la red o PostgreSQL pueden tardar unos segundos más
+// que el healthcheck en aceptar conexiones externas; sin reintento el proceso
+// moría al instante y el contenedor quedaba "unhealthy".
+// DB_CONNECT_TIMEOUT (segundos, por defecto 90) limita la espera total.
+func openStoreWithRetry(cfg config.Config) (*store.SQLStore, error) {
+	total := 90 * time.Second
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("DB_CONNECT_TIMEOUT"))); err == nil && v > 0 {
+		total = time.Duration(v) * time.Second
+	}
+	deadline := time.Now().Add(total)
+	wait := time.Second
+
+	for attempt := 1; ; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		st, err := store.Open(ctx, cfg.DBDriver, cfg.DatabaseURL, cfg.SQLitePath)
+		cancel()
+		if err == nil {
+			if attempt > 1 {
+				log.Printf("[misiva-go] Base de datos disponible tras %d intentos", attempt)
+			}
+			return st, nil
+		}
+		if cfg.DBDriver != "postgres" || time.Now().Add(wait).After(deadline) {
+			return nil, err
+		}
+		log.Printf("[misiva-go] Intento %d: base de datos no disponible (%s): %v — reintentando en %s",
+			attempt, describeDatabaseURL(cfg.DatabaseURL), err, wait)
+		time.Sleep(wait)
+		if wait < 8*time.Second {
+			wait *= 2
+		}
+	}
+}
+
+// describeDatabaseURL devuelve usuario@host:puerto/db sin la contraseña, para logs.
+func describeDatabaseURL(raw string) string {
+	if raw == "" {
+		return "sin DATABASE_URL"
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "DATABASE_URL inválida"
+	}
+	user := ""
+	if u.User != nil {
+		user = u.User.Username() + "@"
+	}
+	return user + u.Host + u.Path
 }
 
 func runHealthProbe(port string) error {

@@ -8,6 +8,16 @@
 #      gracias a `SERVICE_URL_MISIVA_3000` (sin mapear `ports:` al host).
 #   2. Contraseña aleatoria persistente de 64 caracteres para PostgreSQL y Go
 #      gracias a `${SERVICE_PASSWORD_64_POSTGRES}`.
+#
+# Redes: todos los servicios usan la red por defecto del proyecto (Coolify añade
+# además su red <uuid>). PostgreSQL no publica puertos, así que solo es accesible
+# desde los contenedores de este recurso. No se usan redes `internal` propias
+# porque Coolify reescribe las redes y eso rompía la resolución de nombres.
+#
+# IMPORTANTE: PostgreSQL solo aplica POSTGRES_PASSWORD la PRIMERA vez que crea el
+# volumen. Si el volumen `postgres-data` se creó con otra contraseña, backend-go
+# registrará "password authentication failed". Si aún no hay datos, borre ese
+# volumen en Coolify (Resource -> Storages) y vuelva a desplegar.
 # =============================================================================
 
 x-logging: &default-logging
@@ -30,14 +40,10 @@ services:
       POSTGRES_PASSWORD: "${SERVICE_PASSWORD_64_POSTGRES}"
       TZ: "${TZ:-UTC}"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
-    networks:
-      - db_net
+      - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      # pg_isready por TCP local (127.0.0.1): no depende del DNS interno, de la
-      # contraseña ni del escape `$$` (que Coolify no siempre respeta). Usar TCP
-      # en vez del socket evita marcar "healthy" al servidor temporal de initdb,
-      # que solo escucha por socket Unix durante la primera inicialización.
+      # pg_isready por TCP local: no depende de DNS, contraseña ni escapes `$$`.
+      # TCP (no socket) evita dar por sano al servidor temporal de initdb.
       test:
         - CMD
         - pg_isready
@@ -75,28 +81,28 @@ services:
       GO_HOST: "0.0.0.0"
       GO_PORT: "8080"
       DB_DRIVER: "postgres"
-      DATABASE_URL: "${DATABASE_URL:-}"
+      # La URL se construye a partir de estas variables (la contraseña se escapa).
       POSTGRES_HOST: "postgres"
       POSTGRES_PORT: "5432"
       POSTGRES_DB: "${POSTGRES_DB:-misiva}"
       POSTGRES_USER: "${POSTGRES_USER:-misiva}"
       POSTGRES_PASSWORD: "${SERVICE_PASSWORD_64_POSTGRES}"
-      POSTGRES_SSLMODE: "${POSTGRES_SSLMODE:-disable}"
+      POSTGRES_SSLMODE: "disable"
+      # Espera máxima (segundos) a que PostgreSQL acepte conexiones al arrancar.
+      DB_CONNECT_TIMEOUT: "90"
       COOLIFY_PUBLIC_URL: "${SERVICE_URL_MISIVA_3000}"
       SESSION_DAYS: "${SESSION_DAYS:-30}"
       TZ: "${TZ:-UTC}"
     depends_on:
       postgres:
         condition: service_healthy
-    networks:
-      - db_net
-      - default
     healthcheck:
       test: ["CMD", "/app/misiva-backend", "-healthcheck"]
-      interval: 10s
+      interval: 5s
       timeout: 5s
-      retries: 5
-      start_period: 30s
+      retries: 6
+      # Cubre los reintentos de conexión a la base de datos (DB_CONNECT_TIMEOUT).
+      start_period: 100s
     logging: *default-logging
 
   misiva:
@@ -122,17 +128,12 @@ services:
       MISIVA_MCP_ALLOWED_ORIGINS: "${MISIVA_MCP_ALLOWED_ORIGINS:-}"
       TZ: "${TZ:-UTC}"
     volumes:
-      - misiva_data:/data
+      - misiva-data:/data
     depends_on:
       backend-go:
         condition: service_healthy
     logging: *default-logging
 
-networks:
-  db_net:
-    driver: bridge
-    internal: true
-
 volumes:
-  postgres_data:
-  misiva_data:
+  postgres-data:
+  misiva-data:
