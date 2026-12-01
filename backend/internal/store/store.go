@@ -91,7 +91,7 @@ type VerifiedAPIToken struct {
 	ExpiresAt *time.Time
 }
 
-// OAuthClient representa un cliente OAuth 2.1 registrado dinámicamente (RFC 7591) para MCP.
+// OAuthClient representa un cliente OAuth 2.1 registrado vía RFC 7591 o Client ID Metadata Document (CIMD).
 type OAuthClient struct {
 	ClientID                string    `json:"client_id"`
 	ClientSecretHash        string    `json:"-"`
@@ -193,8 +193,9 @@ type Store interface {
 	RevokeAPIToken(ctx context.Context, userID, tokenID string) (bool, error)
 	VerifyAPITokenHash(ctx context.Context, tokenHash string) (VerifiedAPIToken, error)
 
-	// Servidor OAuth 2.1 (MCP Dynamic Client Registration, PKCE S256 y Refresh Tokens)
+	// Servidor OAuth 2.1 (MCP Dynamic Client Registration, CIMD, PKCE S256 y Refresh Tokens)
 	CreateOAuthClient(ctx context.Context, client OAuthClient) (OAuthClient, error)
+	UpsertOAuthClient(ctx context.Context, client OAuthClient) (OAuthClient, error)
 	GetOAuthClient(ctx context.Context, clientID string) (OAuthClient, error)
 	CreateOAuthAuthCode(ctx context.Context, code OAuthAuthCode) error
 	ConsumeOAuthAuthCode(ctx context.Context, codeHash string) (OAuthAuthCode, error)

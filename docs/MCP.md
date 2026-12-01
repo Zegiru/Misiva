@@ -1,81 +1,98 @@
-# Servidor MCP de Misiva (v0.3 · OAuth 2.1 Nativo)
+# Servidor MCP Universal de Misiva (v0.3 · Compatible con Cualquier IA)
 
-Misiva integra un servidor **Model Context Protocol (MCP)** completo con **OAuth 2.1 + PKCE S256 nativo en Go** para que asistentes de IA (Claude Desktop, Claude Code, Cursor, Windsurf, VS Code Copilot, ChatGPT MCP, MCP Inspector, etc.) se conecten en un clic desde el navegador o mediante tokens personales sobre la cuenta del usuario.
-
----
-
-## 1. Arquitectura de Autenticación MCP (OAuth 2.1 + Tokens Personales)
-
-El endpoint `/mcp` soporta **dos modos complementarios** validados contra el motor en Go (`/backend`):
-
-1. **OAuth 2.1 Automático con PKCE `S256` (Estándar oficial MCP)**:
-   - Cuando un cliente MCP intenta conectarse a `/mcp` sin credenciales, recibe `401 Unauthorized` con `WWW-Authenticate: Bearer resource_metadata="<origen>/.well-known/oauth-protected-resource/mcp"`.
-   - El cliente descubre automáticamente los metadatos **RFC 9728** (`/.well-known/oauth-protected-resource/mcp`) y **RFC 8414** (`/.well-known/oauth-authorization-server`).
-   - Se registra dinámicamente mediante **RFC 7591** (`POST /api/oauth/register`).
-   - Abre el navegador en `/oauth/authorize`, donde el usuario inicia sesión (correo/contraseña, **Google**, **GitHub** o **SSO OIDC**), elige qué permisos (`scopes`) conceder y pulsa **Autorizar acceso**.
-   - El cliente canjea el código de un solo uso con `code_verifier` PKCE `S256` en `POST /api/oauth/token` y recibe un `access_token` (`misiva_mcp_...`, 1 h) + `refresh_token` rotativo (`misiva_rt_...`, 30 días).
-   - El usuario puede ver y revocar cualquier cliente OAuth autorizado desde **Cuenta → Acceso MCP** (o el propio cliente mediante **RFC 7009** `POST /api/oauth/revoke`).
-
-2. **Tokens Personales MCP (`misiva_mcp_...`)**:
-   - Ideales para automatizaciones, CI/CD, transporte local `stdio` o clientes que prefieren `Authorization: Bearer <TOKEN>` estático.
+Misiva integra un servidor **Model Context Protocol (MCP)** de compatibilidad universal para que **cualquier asistente de IA, IDE, orquestador de automatizaciones o agente de voz** pueda crear, editar y auditar correos HTML sobre la cuenta del usuario.
 
 ---
 
-## 2. Cómo Conectar un Cliente MCP
+## 1. Matriz de Transportes y Métodos de Autenticación
 
-### Opción A: Conexión Automática OAuth 2.1 (Sin copiar tokens — Recomendado)
+Para que ninguna plataforma de IA quede fuera por diferencias de versión del protocolo MCP o limitaciones de interfaz, Misiva expone **4 transportes simultáneos** y **4 métodos de autenticación**:
 
-Solo necesita la URL pública o local de su instancia (`https://misiva.ejemplo.com/mcp` o `http://localhost:3000/mcp`):
+### Transportes Soportados
+| Transporte | Endpoint / Comando | Versiones / Clientes Compatibles |
+| :--- | :--- | :--- |
+| **Streamable HTTP** *(Estándar moderno)* | `POST / GET / DELETE /mcp` | MCP `2024-10-07` → `2025-11-25` y `2026+` (Claude, ChatGPT, Cursor, VS Code, Windsurf, Gemini CLI, Codex, Zed, Raycast). |
+| **JSON-RPC HTTP directo** *(Sin SSE)* | `POST /mcp` (`Accept: application/json` o `*/*`) | Agentes Python/Go/JS propios, LangChain, llamadas HTTP directas y `curl` (evita errores `406 Not Acceptable`). |
+| **Legacy HTTP + SSE** *(MCP `2024-11-05`)* | `GET /mcp/sse` + `POST /mcp/messages` | n8n (nodo MCP Client), LibreChat, Open WebUI, AnythingLLM, Flowise, Langflow, Make, Cline/Continue clásicos. |
+| **STDIO Local** | `npm run mcp:stdio` | Procesos locales en la misma máquina. |
 
-- **Claude Code CLI**:
+### Métodos de Autenticación Soportados
+1. **OAuth 2.1 + PKCE `S256` Automático (Sin copiar tokens)**:
+   - Descubrimiento **RFC 9728** (`/.well-known/oauth-protected-resource/mcp`), **RFC 8414** (`/.well-known/oauth-authorization-server`) y alias **OpenID Discovery** (`/.well-known/openid-configuration` para ChatGPT Connectors y Copilot Studio).
+   - Soporta tanto **Registro Dinámico de Clientes (RFC 7591)** como **Client ID Metadata Documents HTTPS (`client_id_metadata_document_supported: true`)** (VS Code Copilot / MCP `2025-11-25+`).
+2. **Cabecera `Authorization: Bearer misiva_mcp_...`**: Tokens personales o tokens OAuth emitidos.
+3. **Cabeceras `X-API-Key` o `X-MCP-Token`**: Ideal para proxies, LiteLLM, Dify o API Gateways.
+4. **Parámetro en URL `?token=misiva_mcp_...` (o `?api_key=...`)**: Diseñado específicamente para plataformas cloud y agentes de voz que solo ofrecen un campo **Server URL** sin cabeceras personalizadas (ElevenLabs Agents, Vapi, Retell AI, Make, Zapier).
+
+---
+
+## 2. Cómo Conectar Cada IA
+
+> En Misiva, abra **Cuenta → Acceso MCP** para copiar estas configuraciones prellenadas con su dominio y token en un clic.
+
+### A) Claude (Claude.ai Web, Claude Desktop y Claude Code)
+- **Claude.ai Web / Desktop:** *Settings → Integrations → Add Custom Connector* → pegue `https://misiva.tudominio.com/mcp` y autorice en el navegador.
+- **Claude Code CLI:**
   ```bash
-  claude mcp add --transport http misiva https://misiva.ejemplo.com/mcp
+  claude mcp add --transport http misiva https://misiva.tudominio.com/mcp
   ```
-- **Cursor / VS Code / Windsurf / MCP Inspector**:
-  ```json
-  {
-    "mcpServers": {
-      "misiva": {
-        "url": "https://misiva.ejemplo.com/mcp"
-      }
-    }
-  }
+
+### B) ChatGPT (Connectors / Deep Research) y OpenAI Codex CLI
+- **ChatGPT Web:** *Settings → Connectors → Create* → URL: `https://misiva.tudominio.com/mcp` (usa OAuth 2.1 automático vía `/.well-known/openid-configuration` y `/.well-known/oauth-authorization-server`).
+- **OpenAI Codex CLI (`~/.codex/config.toml`):**
+  ```toml
+  [mcp_servers.misiva]
+  url = "https://misiva.tudominio.com/mcp"
   ```
-  Al conectar por primera vez se abrirá `/oauth/authorize` en su navegador para aprobar los permisos.
 
-### Opción B: Streamable HTTP con Token Personal Manual
-
-1. Entre a Misiva → **Cuenta** → **Acceso MCP**, elija los permisos y pulse **+ Token**.
-2. Configure su cliente con el encabezado `Authorization`:
-
+### C) Cursor, Windsurf, Cline y Roo Code (`mcp.json`)
 ```json
 {
   "mcpServers": {
     "misiva": {
-      "url": "http://localhost:3000/mcp",
+      "url": "https://misiva.tudominio.com/mcp"
+    }
+  }
+}
+```
+
+### D) VS Code — GitHub Copilot Agent Mode (`.vscode/mcp.json`)
+```json
+{
+  "servers": {
+    "misiva": {
+      "type": "http",
+      "url": "https://misiva.tudominio.com/mcp"
+    }
+  }
+}
+```
+
+### E) Gemini CLI y Antigravity (`~/.gemini/settings.json`)
+```json
+{
+  "mcpServers": {
+    "misiva": {
+      "httpUrl": "https://misiva.tudominio.com/mcp",
       "headers": {
-        "Authorization": "Bearer misiva_mcp_SU_TOKEN_PERSONAL"
+        "Authorization": "Bearer misiva_mcp_SU_TOKEN"
       }
     }
   }
 }
 ```
 
-### Opción C: Transporte Local STDIO
+### F) n8n, LibreChat, Open WebUI, AnythingLLM y Flowise (SSE)
+Si la herramienta pide una URL **SSE** (`2024-11-05`):
+- **SSE Endpoint:** `https://misiva.tudominio.com/mcp/sse`
+- **Header:** `Authorization: Bearer misiva_mcp_SU_TOKEN` *(o `X-API-Key: misiva_mcp_SU_TOKEN`)*
 
-```json
-{
-  "mcpServers": {
-    "misiva": {
-      "command": "node",
-      "args": ["/ruta/absoluta/a/Mailing-Studio/scripts/mcp-stdio.mjs"],
-      "env": {
-        "GO_BACKEND_URL": "http://127.0.0.1:8080",
-        "MISIVA_MCP_TOKEN": "misiva_mcp_SU_TOKEN_PERSONAL"
-      }
-    }
-  }
-}
+### G) Agentes de Voz y Automatizadores de Solo URL (ElevenLabs, Vapi, Retell, Make, Zapier)
+Cree un token personal con los permisos mínimos necesarios en **Cuenta → Acceso MCP** y pegue:
+```text
+https://misiva.tudominio.com/mcp?token=misiva_mcp_SU_TOKEN
+# O si exige SSE:
+https://misiva.tudominio.com/mcp/sse?token=misiva_mcp_SU_TOKEN
 ```
 
 ---
@@ -83,7 +100,7 @@ Solo necesita la URL pública o local de su instancia (`https://misiva.ejemplo.c
 ## 3. Permisos Granulares (`scopes`)
 
 | Scope | Descripción | Por defecto |
-| --- | --- | --- |
+| :--- | :--- | :--- |
 | `projects:read` | Listar, leer y renderizar/auditar mailings. | Sí |
 | `projects:write` | Crear mailings, editar ajustes, bloques, variables e importar HTML. | Sí |
 | `projects:delete` | Eliminar proyectos permanentemente. | No |
@@ -96,7 +113,7 @@ Solo necesita la URL pública o local de su instancia (`https://misiva.ejemplo.c
 
 ### Descubrimiento y Catálogos (`readOnly`)
 | Herramienta | Scope | Descripción |
-| --- | --- | --- |
+| :--- | :--- | :--- |
 | `list_templates` | — | Lista las 5 plantillas base (`blank`, `newsletter`, `event`, `promo`, `transactional`) y su estructura. |
 | `list_platforms` | — | Lista las 14 plataformas ESP soportadas (SendGrid, Mailchimp, Brevo, HubSpot, Klaviyo, SES, SFMC, etc.) y su sintaxis. |
 | `list_block_types` | — | Devuelve los 11 tipos de bloques visuales y todas sus propiedades por defecto (`defaultProperties`). |
@@ -104,7 +121,7 @@ Solo necesita la URL pública o local de su instancia (`https://misiva.ejemplo.c
 
 ### Gestión de Proyectos
 | Herramienta | Scope | Descripción |
-| --- | --- | --- |
+| :--- | :--- | :--- |
 | `list_projects` | `projects:read` | Lista proyectos del usuario con búsqueda opcional (`search`) por nombre o asunto. |
 | `get_project` | `projects:read` | Obtiene el proyecto completo o un árbol ligero de bloques (`summaryOnly: true`). |
 | `create_mailing` | `projects:write` | Crea un proyecto desde plantilla aplicando `subject`, `preheader`, `brandColor` y `publicBaseUrl`. |
@@ -114,7 +131,7 @@ Solo necesita la URL pública o local de su instancia (`https://misiva.ejemplo.c
 
 ### Edición Granular por Bloques, Ajustes, Variables e Importación
 | Herramienta | Scope | Descripción |
-| --- | --- | --- |
+| :--- | :--- | :--- |
 | `update_settings` | `projects:write` | Modifica parcialmente `doc.settings` (asunto, preheader, colores claro/oscuro, ancho, UTM, CSS, `outlookVml`). |
 | `add_block` | `projects:write` | Crea e inserta un bloque con valores por defecto seguros en raíz (`index`) o dentro de columnas (`parentColumnsId` + `columnIndex`). |
 | `update_block` | `projects:write` | Actualiza parcialmente las propiedades de un bloque existente mediante su `blockId`. |
@@ -125,7 +142,7 @@ Solo necesita la URL pública o local de su instancia (`https://misiva.ejemplo.c
 
 ### Renderizado y Auditoría de Entregabilidad
 | Herramienta | Scope | Descripción |
-| --- | --- | --- |
+| :--- | :--- | :--- |
 | `render_project` | `projects:read` | Renderiza HTML (tablas + VML Outlook + modo oscuro) y texto plano en modo `export` (14 plataformas o `customPlatform`) o `preview` (`sampleData`), devolviendo peso en KB frente al límite de 102 KB de Gmail y lista de `issues` (`error`, `warning`, `info`). |
 
 ---

@@ -17,9 +17,10 @@ import (
 const SessionCookieName = "misiva_session"
 
 type Server struct {
-	cfg   config.Config
-	store store.Store
-	mux   *http.ServeMux
+	cfg            config.Config
+	store          store.Store
+	mux            *http.ServeMux
+	cimdHTTPClient *http.Client
 }
 
 func New(cfg config.Config, st store.Store) *Server {
@@ -41,11 +42,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 
-	// Servidor OAuth 2.1 nativo para clientes MCP (RFC 9728, RFC 8414, RFC 7591, PKCE S256, RFC 7009)
+	// Servidor OAuth 2.1 / OIDC Discovery nativo para cualquier cliente MCP (RFC 9728, RFC 8414, OIDC, RFC 7591, CIMD, PKCE S256, RFC 7009)
 	s.mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.handleOAuthProtectedResource)
 	s.mux.HandleFunc("GET /.well-known/oauth-protected-resource/{rest...}", s.handleOAuthProtectedResource)
 	s.mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.handleOAuthAuthorizationServer)
 	s.mux.HandleFunc("GET /.well-known/oauth-authorization-server/{rest...}", s.handleOAuthAuthorizationServer)
+	s.mux.HandleFunc("GET /.well-known/openid-configuration", s.handleOAuthAuthorizationServer)
+	s.mux.HandleFunc("GET /.well-known/openid-configuration/{rest...}", s.handleOAuthAuthorizationServer)
 	s.mux.HandleFunc("GET /api/v1/oauth/protected-resource", s.handleOAuthProtectedResource)
 	s.mux.HandleFunc("GET /api/v1/oauth/metadata", s.handleOAuthAuthorizationServer)
 	s.mux.HandleFunc("POST /api/v1/oauth/register", s.handleOAuthRegister)
@@ -253,7 +256,7 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 		if isPublicOAuthCORSPath(r.URL.Path) {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, MCP-Protocol-Version")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept, MCP-Protocol-Version, Mcp-Session-Id, X-Requested-With")
 		} else {
 			origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
 			if origin != "" && allowedSet[strings.ToLower(origin)] {

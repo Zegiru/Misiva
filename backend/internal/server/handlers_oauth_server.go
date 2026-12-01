@@ -1,8 +1,11 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -13,6 +16,8 @@ import (
 	"github.com/zegirulabs/misiva/backend/internal/security"
 	"github.com/zegirulabs/misiva/backend/internal/store"
 )
+
+const maxOAuthRedirectURIs = 25
 
 // publicOrigin resuelve el origen público canónico de Misiva (ej. https://studio.tudominio.com).
 func (s *Server) publicOrigin(r *http.Request) string {
@@ -46,10 +51,10 @@ func writeOAuthError(w http.ResponseWriter, status int, code, description string
 	writeJSON(w, status, payload)
 }
 
-// isPublicOAuthCORSPath identifica los endpoints públicos OAuth 2.1 que clientes MCP
-// basados en navegador (ej. MCP Inspector) consultan mediante fetch cross-origin sin cookies.
+// isPublicOAuthCORSPath identifica los endpoints públicos OAuth 2.1 / OIDC que clientes MCP
+// basados en navegador (Claude.ai, ChatGPT, MCP Inspector, Open WebUI) consultan cross-origin.
 func isPublicOAuthCORSPath(path string) bool {
-	if strings.HasPrefix(path, "/.well-known/oauth-") {
+	if strings.HasPrefix(path, "/.well-known/oauth-") || strings.HasPrefix(path, "/.well-known/openid-configuration") {
 		return true
 	}
 	switch path {
@@ -65,7 +70,7 @@ func isPublicOAuthCORSPath(path string) bool {
 }
 
 // ---------------------------------------------------------------------------
-// Discovery Metadata: RFC 9728 (Protected Resource) y RFC 8414 (Auth Server)
+// Discovery Metadata: RFC 9728 (Protected Resource), RFC 8414 & OIDC Discovery
 // ---------------------------------------------------------------------------
 
 // handleOAuthProtectedResource sirve RFC 9728 OAuth 2.0 Protected Resource Metadata para /mcp.
@@ -81,7 +86,8 @@ func (s *Server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Req
 	})
 }
 
-// handleOAuthAuthorizationServer sirve RFC 8414 OAuth 2.0 / 2.1 Authorization Server Metadata.
+// handleOAuthAuthorizationServer sirve RFC 8414 OAuth 2.0 / 2.1 Authorization Server Metadata
+// (y el alias /.well-known/openid-configuration usado por ChatGPT Connectors y Copilot Studio).
 func (s *Server) handleOAuthAuthorizationServer(w http.ResponseWriter, r *http.Request) {
 	origin := s.publicOrigin(r)
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -97,13 +103,14 @@ func (s *Server) handleOAuthAuthorizationServer(w http.ResponseWriter, r *http.R
 		"token_endpoint_auth_methods_supported":          []string{"none", "client_secret_post", "client_secret_basic"},
 		"revocation_endpoint_auth_methods_supported":     []string{"none", "client_secret_post", "client_secret_basic"},
 		"code_challenge_methods_supported":               []string{"S256"},
+		"client_id_metadata_document_supported":          true,
 		"authorization_response_iss_parameter_supported": true,
 		"service_documentation":                          origin,
 	})
 }
 
 // ---------------------------------------------------------------------------
-// Dynamic Client Registration (RFC 7591)
+// Dynamic Client Registration (RFC 7591) & Client ID Metadata Documents (CIMD)
 // ---------------------------------------------------------------------------
 
 func validateOAuthRedirectURI(raw string) bool {
@@ -157,6 +164,171 @@ func validOptionalHTTPURL(raw string) bool {
 	return sc == "https" || sc == "http"
 }
 
+func isPublicGlobalIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	return true
+}
+
+func newSafeCIMDHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, errors.New("no se pudo resolver el host del documento client_id")
+			}
+			for _, ipAddr := range ips {
+				if !isPublicGlobalIP(ipAddr.IP) {
+					return nil, errors.New("dirección IP privada o local no permitida para client_id metadata")
+				}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+	}
+	return &http.Client{
+		Timeout:   4 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func isValidCIMDURL(raw string) bool {
+	if len(raw) == 0 || len(raw) > 512 || !strings.HasPrefix(strings.ToLower(raw), "https://") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return false
+	}
+	// draft-ietf-oauth-client-id-metadata-document exige un componente de ruta no vacío distinto de "/".
+	return u.Path != "" && u.Path != "/"
+}
+
+// resolveOAuthClient busca un cliente registrado en BD o descubre automáticamente un Client ID Metadata Document HTTPS (MCP 2025-11-25+).
+func (s *Server) resolveOAuthClient(ctx context.Context, clientID string) (store.OAuthClient, error) {
+	clientID = strings.TrimSpace(clientID)
+	if clientID == "" {
+		return store.OAuthClient{}, store.ErrNotFound
+	}
+
+	existing, err := s.store.GetOAuthClient(ctx, clientID)
+	if err == nil {
+		// Si es un documento CIMD cacheado hace menos de 1 hora (o un cliente DCR normal), devolverlo directamente.
+		if !isValidCIMDURL(clientID) || time.Since(existing.CreatedAt) < time.Hour {
+			return existing, nil
+		}
+	}
+
+	if !isValidCIMDURL(clientID) {
+		if err != nil {
+			return store.OAuthClient{}, err
+		}
+		return existing, nil
+	}
+
+	httpClient := s.cimdHTTPClient
+	if httpClient == nil {
+		httpClient = newSafeCIMDHTTPClient()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clientID, nil)
+	if err != nil {
+		return store.OAuthClient{}, store.ErrNotFound
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "Misiva-OAuth-2.1/0.3")
+
+	res, err := httpClient.Do(req)
+	if err != nil {
+		if existing.ClientID != "" {
+			return existing, nil
+		}
+		return store.OAuthClient{}, store.ErrNotFound
+	}
+	defer res.Body.Close()
+
+	if res.StatusCode != http.StatusOK {
+		return store.OAuthClient{}, store.ErrNotFound
+	}
+
+	var doc struct {
+		ClientID                string   `json:"client_id"`
+		ClientName              string   `json:"client_name"`
+		ClientURI               string   `json:"client_uri"`
+		RedirectURIs            []string `json:"redirect_uris"`
+		GrantTypes              []string `json:"grant_types"`
+		TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 32*1024)).Decode(&doc); err != nil {
+		return store.OAuthClient{}, store.ErrNotFound
+	}
+
+	// Seguridad obligatoria CIMD: el campo client_id dentro del JSON debe coincidir exactamente con la URL consultada.
+	if strings.TrimSpace(doc.ClientID) != clientID {
+		return store.OAuthClient{}, store.ErrNotFound
+	}
+	authMethod := strings.TrimSpace(doc.TokenEndpointAuthMethod)
+	if authMethod == "" {
+		authMethod = "none"
+	}
+	if authMethod != "none" {
+		return store.OAuthClient{}, store.ErrNotFound
+	}
+
+	if len(doc.RedirectURIs) == 0 || len(doc.RedirectURIs) > maxOAuthRedirectURIs {
+		return store.OAuthClient{}, store.ErrNotFound
+	}
+	cleanRedirects := make([]string, 0, len(doc.RedirectURIs))
+	seen := make(map[string]bool, len(doc.RedirectURIs))
+	for _, rawURI := range doc.RedirectURIs {
+		trimmed := strings.TrimSpace(rawURI)
+		if !validateOAuthRedirectURI(trimmed) {
+			return store.OAuthClient{}, store.ErrNotFound
+		}
+		if !seen[trimmed] {
+			seen[trimmed] = true
+			cleanRedirects = append(cleanRedirects, trimmed)
+		}
+	}
+
+	clientName := strings.TrimSpace(doc.ClientName)
+	if clientName == "" {
+		if u, err := url.Parse(clientID); err == nil && u.Hostname() != "" {
+			clientName = u.Hostname()
+		} else {
+			clientName = "Cliente MCP"
+		}
+	}
+	if utf8.RuneCountInString(clientName) > 120 {
+		clientName = string([]rune(clientName)[:120])
+	}
+
+	clientURI := strings.TrimSpace(doc.ClientURI)
+	if !validOptionalHTTPURL(clientURI) {
+		clientURI = ""
+	}
+
+	return s.store.UpsertOAuthClient(ctx, store.OAuthClient{
+		ClientID:                clientID,
+		ClientName:              clientName,
+		ClientURI:               clientURI,
+		RedirectURIs:            cleanRedirects,
+		GrantTypes:              []string{"authorization_code", "refresh_token"},
+		TokenEndpointAuthMethod: "none",
+	})
+}
+
 // handleOAuthRegister implementa el registro dinámico de clientes MCP según RFC 7591.
 func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	rlKey := s.rateLimitKey("oauth_register", r, "dcr")
@@ -180,8 +352,8 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(req.RedirectURIs) == 0 || len(req.RedirectURIs) > 10 {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "Debe registrar entre 1 y 10 redirect_uris válidas.")
+	if len(req.RedirectURIs) == 0 || len(req.RedirectURIs) > maxOAuthRedirectURIs {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "Debe registrar entre 1 y 25 redirect_uris válidas.")
 		return
 	}
 	cleanRedirects := make([]string, 0, len(req.RedirectURIs))
@@ -425,9 +597,9 @@ func (s *Server) handleOAuthAuthorizeInfo(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	client, err := s.store.GetOAuthClient(r.Context(), clientID)
+	client, err := s.resolveOAuthClient(r.Context(), clientID)
 	if err != nil {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_client", "El cliente OAuth no está registrado en Misiva.")
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client", "El cliente OAuth no está registrado ni publica un documento de metadatos válido.")
 		return
 	}
 
@@ -511,7 +683,7 @@ func (s *Server) handleOAuthAuthorizeSubmit(w http.ResponseWriter, r *http.Reque
 
 	clientID := strings.TrimSpace(req.ClientID)
 	redirectURI := strings.TrimSpace(req.RedirectURI)
-	client, err := s.store.GetOAuthClient(r.Context(), clientID)
+	client, err := s.resolveOAuthClient(r.Context(), clientID)
 	if err != nil {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client", "Cliente OAuth desconocido.")
 		return
@@ -909,6 +1081,3 @@ func (s *Server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
-
-// suppress unused net import check if needed (used via net/url / helpers)
-var _ = net.SplitHostPort

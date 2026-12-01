@@ -4,7 +4,7 @@ import { goBackendEnabled, proxyToGoBackend } from "@/lib/server/go-backend";
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, MCP-Protocol-Version",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, MCP-Protocol-Version, Mcp-Session-Id",
 };
 
 export async function OPTIONS() {
@@ -31,6 +31,7 @@ export async function GET(request: Request) {
       grant_types_supported: ["authorization_code", "refresh_token"],
       token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
       code_challenge_methods_supported: ["S256"],
+      client_id_metadata_document_supported: true,
     },
     { headers: { "Cache-Control": "no-store", ...CORS_HEADERS } },
   );

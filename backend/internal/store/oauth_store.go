@@ -73,7 +73,7 @@ func (s *SQLStore) migrateOAuth(ctx context.Context) error {
 	}
 
 	stmts := []string{
-		`ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS client_id VARCHAR(120) NOT NULL DEFAULT '';`,
+		`ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS client_id TEXT NOT NULL DEFAULT '';`,
 		`CREATE TABLE IF NOT EXISTS oauth_identities (
 			provider VARCHAR(32) NOT NULL,
 			provider_user_id VARCHAR(180) NOT NULL,
@@ -84,7 +84,7 @@ func (s *SQLStore) migrateOAuth(ctx context.Context) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS oauth_identities_user_idx ON oauth_identities(user_id);`,
 		`CREATE TABLE IF NOT EXISTS oauth_clients (
-			client_id VARCHAR(120) PRIMARY KEY,
+			client_id TEXT PRIMARY KEY,
 			client_secret_hash VARCHAR(128) NOT NULL DEFAULT '',
 			client_name VARCHAR(120) NOT NULL,
 			client_uri TEXT NOT NULL DEFAULT '',
@@ -95,7 +95,7 @@ func (s *SQLStore) migrateOAuth(ctx context.Context) error {
 		);`,
 		`CREATE TABLE IF NOT EXISTS oauth_auth_codes (
 			code_hash CHAR(64) PRIMARY KEY,
-			client_id VARCHAR(120) NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+			client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
 			user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 			redirect_uri TEXT NOT NULL,
 			scopes TEXT[] NOT NULL DEFAULT ARRAY['projects:read', 'projects:write']::TEXT[],
@@ -109,7 +109,7 @@ func (s *SQLStore) migrateOAuth(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
 			id UUID PRIMARY KEY,
 			token_hash CHAR(64) NOT NULL UNIQUE,
-			client_id VARCHAR(120) NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+			client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
 			user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 			access_token_id VARCHAR(64) NOT NULL DEFAULT '',
 			scopes TEXT[] NOT NULL DEFAULT ARRAY['projects:read', 'projects:write']::TEXT[],
@@ -118,6 +118,11 @@ func (s *SQLStore) migrateOAuth(ctx context.Context) error {
 			expires_at TIMESTAMPTZ NOT NULL,
 			revoked_at TIMESTAMPTZ
 		);`,
+		// Amplía client_id a TEXT en despliegues PostgreSQL previos para soportar Client ID Metadata Documents (URLs HTTPS).
+		`ALTER TABLE api_tokens ALTER COLUMN client_id TYPE TEXT;`,
+		`ALTER TABLE oauth_clients ALTER COLUMN client_id TYPE TEXT;`,
+		`ALTER TABLE oauth_auth_codes ALTER COLUMN client_id TYPE TEXT;`,
+		`ALTER TABLE oauth_refresh_tokens ALTER COLUMN client_id TYPE TEXT;`,
 		`CREATE INDEX IF NOT EXISTS oauth_refresh_user_idx ON oauth_refresh_tokens(user_id);`,
 		`CREATE INDEX IF NOT EXISTS oauth_refresh_access_idx ON oauth_refresh_tokens(access_token_id);`,
 	}
@@ -243,11 +248,10 @@ func (s *SQLStore) UpsertOAuthUser(ctx context.Context, provider, providerUserID
 }
 
 // ---------------------------------------------------------------------------
-// Clientes OAuth 2.1 (RFC 7591 Dynamic Client Registration)
+// Clientes OAuth 2.1 (RFC 7591 Dynamic Client Registration + CIMD)
 // ---------------------------------------------------------------------------
 
-func (s *SQLStore) CreateOAuthClient(ctx context.Context, c OAuthClient) (OAuthClient, error) {
-	now := time.Now().UTC()
+func normalizeOAuthClientDefaults(c *storeClientAlias) {
 	if c.ClientID == "" {
 		c.ClientID = "mcp_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	}
@@ -260,6 +264,13 @@ func (s *SQLStore) CreateOAuthClient(ctx context.Context, c OAuthClient) (OAuthC
 	if c.TokenEndpointAuthMethod == "" {
 		c.TokenEndpointAuthMethod = "none"
 	}
+}
+
+type storeClientAlias = OAuthClient
+
+func (s *SQLStore) CreateOAuthClient(ctx context.Context, c OAuthClient) (OAuthClient, error) {
+	now := time.Now().UTC()
+	normalizeOAuthClientDefaults(&c)
 	c.CreatedAt = now
 
 	urisJSON, _ := json.Marshal(c.RedirectURIs)
@@ -268,6 +279,35 @@ func (s *SQLStore) CreateOAuthClient(ctx context.Context, c OAuthClient) (OAuthC
 	_, err := s.db.ExecContext(
 		ctx,
 		s.rebind(`INSERT INTO oauth_clients (client_id, client_secret_hash, client_name, client_uri, redirect_uris, grant_types, token_endpoint_auth_method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
+		c.ClientID, c.ClientSecretHash, c.ClientName, c.ClientURI, string(urisJSON), string(grantsJSON), c.TokenEndpointAuthMethod, s.timeArg(now),
+	)
+	if err != nil {
+		return OAuthClient{}, err
+	}
+	return c, nil
+}
+
+func (s *SQLStore) UpsertOAuthClient(ctx context.Context, c OAuthClient) (OAuthClient, error) {
+	now := time.Now().UTC()
+	normalizeOAuthClientDefaults(&c)
+	c.CreatedAt = now
+
+	urisJSON, _ := json.Marshal(c.RedirectURIs)
+	grantsJSON, _ := json.Marshal(c.GrantTypes)
+
+	_, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`
+			INSERT INTO oauth_clients (client_id, client_secret_hash, client_name, client_uri, redirect_uris, grant_types, token_endpoint_auth_method, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (client_id) DO UPDATE SET
+				client_name = EXCLUDED.client_name,
+				client_uri = EXCLUDED.client_uri,
+				redirect_uris = EXCLUDED.redirect_uris,
+				grant_types = EXCLUDED.grant_types,
+				token_endpoint_auth_method = EXCLUDED.token_endpoint_auth_method,
+				created_at = EXCLUDED.created_at
+		`),
 		c.ClientID, c.ClientSecretHash, c.ClientName, c.ClientURI, string(urisJSON), string(grantsJSON), c.TokenEndpointAuthMethod, s.timeArg(now),
 	)
 	if err != nil {

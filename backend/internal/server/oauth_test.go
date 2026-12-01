@@ -56,7 +56,7 @@ func TestOAuth21MCPFlowEndToEnd(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 
-	// 1. Verificar Discovery RFC 9728 y RFC 8414
+	// 1. Verificar Discovery RFC 9728, RFC 8414 y alias OIDC (/.well-known/openid-configuration)
 	res, prMeta := doJSON(t, http.MethodGet, ts.URL+"/.well-known/oauth-protected-resource/mcp", nil, map[string]string{
 		"Origin": "http://inspector.local",
 	})
@@ -68,8 +68,15 @@ func TestOAuth21MCPFlowEndToEnd(t *testing.T) {
 	}
 
 	res, asMeta := doJSON(t, http.MethodGet, ts.URL+"/.well-known/oauth-authorization-server", nil, nil)
-	if res.StatusCode != http.StatusOK || asMeta["token_endpoint"] != ts.URL+"/api/oauth/token" {
+	if res.StatusCode != http.StatusOK || asMeta["token_endpoint"] != ts.URL+"/api/oauth/token" || asMeta["client_id_metadata_document_supported"] != true {
 		t.Fatalf("authorization-server inesperado: %d %v", res.StatusCode, asMeta)
+	}
+
+	res, oidcMeta := doJSON(t, http.MethodGet, ts.URL+"/.well-known/openid-configuration", nil, map[string]string{
+		"Origin": "https://chatgpt.com",
+	})
+	if res.StatusCode != http.StatusOK || oidcMeta["authorization_endpoint"] != ts.URL+"/oauth/authorize" || res.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("openid-configuration inesperado: %d %v", res.StatusCode, oidcMeta)
 	}
 
 	// 2. Registrar usuario en Misiva para aprobar el consentimiento
@@ -257,6 +264,83 @@ func TestOAuth21MCPFlowEndToEnd(t *testing.T) {
 	})
 	if res.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("tras revocar refresh_token, el access_token asociado debía quedar revocado, status=%d", res.StatusCode)
+	}
+}
+
+func TestOAuth21ClientMetadataDocumentFlow(t *testing.T) {
+	// Simula un cliente MCP moderno (ej. VS Code / Claude 2025-11-25+) que usa una URL HTTPS como client_id sin DCR previo.
+	var cimdURL string
+	cimdServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/oauth/client-metadata.json" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"client_id":                  cimdURL,
+			"client_name":                "VS Code Copilot MCP",
+			"client_uri":                 "https://code.visualstudio.com",
+			"redirect_uris":              []string{"vscode://vscode.mcp/oauth/callback", "http://127.0.0.1:33445/callback"},
+			"token_endpoint_auth_method": "none",
+		})
+	}))
+	t.Cleanup(cimdServer.Close)
+	cimdURL = cimdServer.URL + "/oauth/client-metadata.json"
+
+	st, err := store.Open(context.Background(), "sqlite", "", ":memory:")
+	if err != nil {
+		t.Fatalf("abrir sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	srv := New(config.Config{
+		Host:                       "127.0.0.1",
+		Port:                       "0",
+		DBDriver:                   "sqlite",
+		SQLitePath:                 ":memory:",
+		SessionDays:                30,
+		OAuthStateSecret:           []byte("0123456789abcdef0123456789abcdef"),
+		OAuthAccessTokenTTLSeconds: 3600,
+		OAuthRefreshTokenDays:      30,
+	}, st)
+	srv.cimdHTTPClient = cimdServer.Client()
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	_, regUser := doJSON(t, http.MethodPost, ts.URL+"/api/v1/auth/register", map[string]any{
+		"name":     "Usuario CIMD",
+		"email":    "cimd@misiva.app",
+		"password": "SuperPasswordSegura123!",
+	}, nil)
+	sessionToken := regUser["sessionToken"].(string)
+
+	verifier, _ := security.RandomToken(36)
+	challenge := security.PKCEChallengeS256(verifier)
+
+	res, consent := doJSON(t, http.MethodPost, ts.URL+"/api/v1/oauth/authorize", map[string]any{
+		"clientId":            cimdURL,
+		"redirectUri":         "vscode://vscode.mcp/oauth/callback",
+		"state":               "cimd-state",
+		"codeChallenge":       challenge,
+		"codeChallengeMethod": "S256",
+		"scopes":              []string{"projects:read"},
+		"approve":             true,
+	}, map[string]string{"Authorization": "Bearer " + sessionToken})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("consentimiento con CIMD falló: %d %v", res.StatusCode, consent)
+	}
+	parsedRedir, _ := url.Parse(consent["redirectTo"].(string))
+	code := parsedRedir.Query().Get("code")
+
+	res, tok := doForm(t, ts.URL+"/api/v1/oauth/token", url.Values{
+		"grant_type":    []string{"authorization_code"},
+		"code":          []string{code},
+		"redirect_uri":  []string{"vscode://vscode.mcp/oauth/callback"},
+		"client_id":     []string{cimdURL},
+		"code_verifier": []string{verifier},
+	}, nil)
+	if res.StatusCode != http.StatusOK || tok["access_token"] == nil {
+		t.Fatalf("intercambio token CIMD falló: %d %v", res.StatusCode, tok)
 	}
 }
 
