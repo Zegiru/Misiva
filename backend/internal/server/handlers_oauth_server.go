@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,19 +20,89 @@ import (
 
 const maxOAuthRedirectURIs = 25
 
+// defaultManualOAuthRedirectURIs reúne las URIs de callback estándar de los conectores IA más usados
+// cuando un administrador configura MCP_OAUTH_CLIENT_ID sin especificar MCP_OAUTH_REDIRECT_URIS.
+var defaultManualOAuthRedirectURIs = []string{
+	"https://chatgpt.com/connector_platform_oauth_redirect",
+	"https://platform.openai.com/apps-manage/oauth",
+	"https://claude.ai/api/mcp/auth_callback",
+	"https://claude.com/api/mcp/auth_callback",
+	"cursor://anysphere.cursor-mcp/oauth/callback",
+	"https://vscode.dev/redirect",
+	"https://insiders.vscode.dev/redirect",
+	"http://127.0.0.1/callback",
+	"http://127.0.0.1/",
+	"http://localhost/callback",
+	"http://localhost/",
+	"https://oauth.pstmn.io/v1/callback",
+}
+
+// wellKnownCIMDClients actúa como respaldo verificado cuando el contenedor corre en un VPS
+// cuya IP de datacenter recibe bloqueo antibot (ej. Cloudflare 403) o restricción de salida al consultar
+// documentos oficiales conocidos de Client ID Metadata (MCP 2025-11-25+).
+var wellKnownCIMDClients = map[string]store.OAuthClient{
+	"https://claude.ai/oauth/mcp-oauth-client-metadata": {
+		ClientID:                "https://claude.ai/oauth/mcp-oauth-client-metadata",
+		ClientName:              "Claude",
+		ClientURI:               "https://claude.ai",
+		RedirectURIs:            []string{"https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"},
+		GrantTypes:              []string{"authorization_code", "refresh_token"},
+		TokenEndpointAuthMethod: "none",
+	},
+	"https://claude.com/oauth/mcp-oauth-client-metadata": {
+		ClientID:                "https://claude.com/oauth/mcp-oauth-client-metadata",
+		ClientName:              "Claude",
+		ClientURI:               "https://claude.com",
+		RedirectURIs:            []string{"https://claude.com/api/mcp/auth_callback", "https://claude.ai/api/mcp/auth_callback"},
+		GrantTypes:              []string{"authorization_code", "refresh_token"},
+		TokenEndpointAuthMethod: "none",
+	},
+	"https://vscode.dev/oauth/client-metadata.json": {
+		ClientID:                "https://vscode.dev/oauth/client-metadata.json",
+		ClientName:              "Visual Studio Code",
+		ClientURI:               "https://vscode.dev/product",
+		RedirectURIs:            []string{"http://127.0.0.1:33418/", "https://vscode.dev/redirect"},
+		GrantTypes:              []string{"authorization_code", "refresh_token"},
+		TokenEndpointAuthMethod: "none",
+	},
+	"https://insiders.vscode.dev/oauth/client-metadata.json": {
+		ClientID:                "https://insiders.vscode.dev/oauth/client-metadata.json",
+		ClientName:              "Visual Studio Code - Insiders",
+		ClientURI:               "https://insiders.vscode.dev",
+		RedirectURIs:            []string{"http://127.0.0.1:33418/", "https://insiders.vscode.dev/redirect", "https://vscode.dev/redirect"},
+		GrantTypes:              []string{"authorization_code", "refresh_token"},
+		TokenEndpointAuthMethod: "none",
+	},
+}
+
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
 // publicOrigin resuelve el origen público canónico de Misiva (ej. https://studio.tudominio.com).
 func (s *Server) publicOrigin(r *http.Request) string {
+	isHTTPS := requestArrivedOverHTTPS(r)
+
 	if s.cfg.AppOrigin != "" {
-		return strings.TrimRight(s.cfg.AppOrigin, "/")
-	}
-	proto := firstForwardedValue(r.Header.Get("X-Forwarded-Proto"))
-	if proto == "" {
-		if r.TLS != nil {
-			proto = "https"
-		} else {
-			proto = "http"
+		configured := strings.TrimRight(s.cfg.AppOrigin, "/")
+		// Si la plataforma inyectó http://dominio.com pero el proxy inverso / Cloudflare sirve HTTPS,
+		// promovemos automáticamente a https:// para evitar redirecciones 301 que rompen POST OAuth DCR/token.
+		if isHTTPS && strings.HasPrefix(strings.ToLower(configured), "http://") {
+			if u, err := url.Parse(configured); err == nil && !isLoopbackHostname(u.Hostname()) {
+				return "https://" + u.Host
+			}
 		}
+		return configured
 	}
+
+	proto := firstForwardedValue(r.Header.Get("X-Forwarded-Proto"))
+	if isHTTPS {
+		proto = "https"
+	} else if proto == "" {
+		proto = "http"
+	}
+
 	host := firstForwardedValue(r.Header.Get("X-Forwarded-Host"))
 	if host == "" {
 		host = r.Host
@@ -130,8 +201,7 @@ func validateOAuthRedirectURI(raw string) bool {
 		return u.Host != ""
 	case "http":
 		// RFC 8252 §7.3: HTTP sin TLS solo está permitido en interfaces loopback locales.
-		host := strings.ToLower(u.Hostname())
-		return host == "localhost" || host == "127.0.0.1" || host == "::1"
+		return isLoopbackHostname(u.Hostname())
 	default:
 		// RFC 8252 §7.1: Esquemas nativos personalizados para clientes de escritorio/IDE (ej. cursor://, claude://, vscode://).
 		first := scheme[0]
@@ -147,6 +217,46 @@ func validateOAuthRedirectURI(raw string) bool {
 		}
 		return u.Host != "" || u.Path != "" || u.Opaque != ""
 	}
+}
+
+// matchesRegisteredRedirectURI verifica coincidencia exacta o coincidencia loopback con puerto efímero
+// según RFC 8252 §7.3 (requerido por OAuth 2.1 y clientes MCP nativos como VS Code, Claude Code y Cursor CLI).
+func matchesRegisteredRedirectURI(registered []string, requested string) bool {
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return false
+	}
+	if containsExactString(registered, requested) {
+		return true
+	}
+
+	reqURL, err := url.Parse(requested)
+	if err != nil || !strings.EqualFold(reqURL.Scheme, "http") || reqURL.Fragment != "" || !isLoopbackHostname(reqURL.Hostname()) {
+		return false
+	}
+	reqHost := strings.ToLower(reqURL.Hostname())
+	reqPath := reqURL.EscapedPath()
+	if reqPath == "" {
+		reqPath = "/"
+	}
+
+	for _, regRaw := range registered {
+		regURL, err := url.Parse(strings.TrimSpace(regRaw))
+		if err != nil || !strings.EqualFold(regURL.Scheme, "http") {
+			continue
+		}
+		if strings.ToLower(regURL.Hostname()) != reqHost {
+			continue
+		}
+		regPath := regURL.EscapedPath()
+		if regPath == "" {
+			regPath = "/"
+		}
+		if regPath == reqPath && regURL.RawQuery == reqURL.RawQuery {
+			return true
+		}
+	}
+	return false
 }
 
 func validOptionalHTTPURL(raw string) bool {
@@ -174,9 +284,28 @@ func isPublicGlobalIP(ip net.IP) bool {
 	return true
 }
 
+// orderIPv4First ordena direcciones IP priorizando IPv4 sobre IPv6.
+// En contenedores Docker/Coolify sin enrutamiento IPv6 saliente, marcar primero un registro AAAA falla con
+// "network is unreachable" si no se prioriza IPv4 ni se prueban las demás IPs resueltas.
+func orderIPv4First(ips []net.IPAddr) []net.IP {
+	ordered := make([]net.IP, 0, len(ips))
+	for _, item := range ips {
+		if item.IP.To4() != nil {
+			ordered = append(ordered, item.IP)
+		}
+	}
+	for _, item := range ips {
+		if item.IP.To4() == nil {
+			ordered = append(ordered, item.IP)
+		}
+	}
+	return ordered
+}
+
 func newSafeCIMDHTTPClient() *http.Client {
-	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	dialer := &net.Dialer{Timeout: 4 * time.Second}
 	transport := &http.Transport{
+		TLSHandshakeTimeout: 4 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -191,14 +320,29 @@ func newSafeCIMDHTTPClient() *http.Client {
 					return nil, errors.New("dirección IP privada o local no permitida para client_id metadata")
 				}
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+			ordered := orderIPv4First(ips)
+			var lastErr error
+			for _, ip := range ordered {
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			return nil, lastErr
 		},
 	}
 	return &http.Client{
-		Timeout:   4 * time.Second,
+		Timeout:   6 * time.Second,
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
+			if len(via) > 3 {
+				return errors.New("demasiadas redirecciones al consultar client_id metadata")
+			}
+			if !isValidCIMDURL(req.URL.String()) {
+				return errors.New("redirección hacia URL no permitida para client_id metadata")
+			}
+			return nil
 		},
 	}
 }
@@ -224,7 +368,7 @@ func (s *Server) resolveOAuthClient(ctx context.Context, clientID string) (store
 
 	existing, err := s.store.GetOAuthClient(ctx, clientID)
 	if err == nil {
-		// Si es un documento CIMD cacheado hace menos de 1 hora (o un cliente DCR normal), devolverlo directamente.
+		// Si es un documento CIMD cacheado hace menos de 1 hora (o un cliente DCR/estático normal), devolverlo directamente.
 		if !isValidCIMDURL(clientID) || time.Since(existing.CreatedAt) < time.Hour {
 			return existing, nil
 		}
@@ -232,9 +376,22 @@ func (s *Server) resolveOAuthClient(ctx context.Context, clientID string) (store
 
 	if !isValidCIMDURL(clientID) {
 		if err != nil {
+			log.Printf("[misiva-go] cliente OAuth no registrado: client_id=%q", clientID)
 			return store.OAuthClient{}, err
 		}
 		return existing, nil
+	}
+
+	fallbackOrExisting := func(reason string) (store.OAuthClient, error) {
+		if existing.ClientID != "" {
+			return existing, nil
+		}
+		if known, ok := wellKnownCIMDClients[clientID]; ok {
+			log.Printf("[misiva-go] usando metadatos CIMD verificados integrados para %s (%s)", clientID, reason)
+			return s.store.UpsertOAuthClient(ctx, known)
+		}
+		log.Printf("[misiva-go] fallo al resolver CIMD %q: %s", clientID, reason)
+		return store.OAuthClient{}, store.ErrNotFound
 	}
 
 	httpClient := s.cimdHTTPClient
@@ -244,22 +401,19 @@ func (s *Server) resolveOAuthClient(ctx context.Context, clientID string) (store
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clientID, nil)
 	if err != nil {
-		return store.OAuthClient{}, store.ErrNotFound
+		return fallbackOrExisting("URL inválida")
 	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "Misiva-OAuth-2.1/0.3")
+	req.Header.Set("Accept", "application/json, */*;q=0.8")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; MisivaOAuth/0.3; +https://modelcontextprotocol.io)")
 
 	res, err := httpClient.Do(req)
 	if err != nil {
-		if existing.ClientID != "" {
-			return existing, nil
-		}
-		return store.OAuthClient{}, store.ErrNotFound
+		return fallbackOrExisting(err.Error())
 	}
 	defer res.Body.Close()
 
 	if res.StatusCode != http.StatusOK {
-		return store.OAuthClient{}, store.ErrNotFound
+		return fallbackOrExisting("HTTP " + res.Status)
 	}
 
 	var doc struct {
@@ -271,11 +425,12 @@ func (s *Server) resolveOAuthClient(ctx context.Context, clientID string) (store
 		TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
 	}
 	if err := json.NewDecoder(io.LimitReader(res.Body, 32*1024)).Decode(&doc); err != nil {
-		return store.OAuthClient{}, store.ErrNotFound
+		return fallbackOrExisting("JSON inválido")
 	}
 
-	// Seguridad obligatoria CIMD: el campo client_id dentro del JSON debe coincidir exactamente con la URL consultada.
+	// Seguridad obligatoria CIMD: el campo client_id dentro del JSON debe coincidir exactamente con la URL solicitada.
 	if strings.TrimSpace(doc.ClientID) != clientID {
+		log.Printf("[misiva-go] CIMD rechazado: client_id interno %q != %q", doc.ClientID, clientID)
 		return store.OAuthClient{}, store.ErrNotFound
 	}
 	authMethod := strings.TrimSpace(doc.TokenEndpointAuthMethod)
@@ -283,10 +438,12 @@ func (s *Server) resolveOAuthClient(ctx context.Context, clientID string) (store
 		authMethod = "none"
 	}
 	if authMethod != "none" {
+		log.Printf("[misiva-go] CIMD rechazado: token_endpoint_auth_method=%q no permitido en clientes públicos", authMethod)
 		return store.OAuthClient{}, store.ErrNotFound
 	}
 
 	if len(doc.RedirectURIs) == 0 || len(doc.RedirectURIs) > maxOAuthRedirectURIs {
+		log.Printf("[misiva-go] CIMD rechazado: redirect_uris vacías o excesivas (%d)", len(doc.RedirectURIs))
 		return store.OAuthClient{}, store.ErrNotFound
 	}
 	cleanRedirects := make([]string, 0, len(doc.RedirectURIs))
@@ -294,6 +451,7 @@ func (s *Server) resolveOAuthClient(ctx context.Context, clientID string) (store
 	for _, rawURI := range doc.RedirectURIs {
 		trimmed := strings.TrimSpace(rawURI)
 		if !validateOAuthRedirectURI(trimmed) {
+			log.Printf("[misiva-go] CIMD rechazado: redirect_uri no válida %q", trimmed)
 			return store.OAuthClient{}, store.ErrNotFound
 		}
 		if !seen[trimmed] {
@@ -384,23 +542,19 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	grantTypes := req.GrantTypes
-	if len(grantTypes) == 0 {
-		grantTypes = []string{"authorization_code", "refresh_token"}
-	} else {
-		cleanGrants := make([]string, 0, len(grantTypes))
+	// RFC 7591 §2: Intersectamos grant_types solicitados con los soportados por Misiva,
+	// exigiendo que authorization_code esté incluido (sin fallar si el cliente envía grants opcionales extra como jwt-bearer).
+	grantTypes := []string{"authorization_code", "refresh_token"}
+	if len(req.GrantTypes) > 0 {
+		cleanGrants := make([]string, 0, 2)
 		seenGrant := make(map[string]bool)
 		hasAuthCode := false
-		for _, g := range grantTypes {
+		for _, g := range req.GrantTypes {
 			g = strings.TrimSpace(g)
-			if g != "authorization_code" && g != "refresh_token" {
-				writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "grant_type no soportado: "+g)
-				return
-			}
 			if g == "authorization_code" {
 				hasAuthCode = true
 			}
-			if !seenGrant[g] {
+			if (g == "authorization_code" || g == "refresh_token") && !seenGrant[g] {
 				seenGrant[g] = true
 				cleanGrants = append(cleanGrants, g)
 			}
@@ -417,9 +571,7 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		for _, rt := range req.ResponseTypes {
 			if strings.TrimSpace(rt) == "code" {
 				hasCode = true
-			} else {
-				writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "response_type no soportado: "+rt)
-				return
+				break
 			}
 		}
 		if !hasCode {
@@ -611,8 +763,8 @@ func (s *Server) handleOAuthAuthorizeInfo(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	if !containsExactString(client.RedirectURIs, redirectURI) {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "redirect_uri no coincide exactamente con las URIs registradas para este cliente.")
+	if !matchesRegisteredRedirectURI(client.RedirectURIs, redirectURI) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "redirect_uri no coincide con las URIs autorizadas para este cliente.")
 		return
 	}
 
@@ -691,8 +843,8 @@ func (s *Server) handleOAuthAuthorizeSubmit(w http.ResponseWriter, r *http.Reque
 	if redirectURI == "" && len(client.RedirectURIs) == 1 {
 		redirectURI = client.RedirectURIs[0]
 	}
-	// Seguridad crítica OAuth 2.1: NUNCA redirigir antes de comprobar coincidencia exacta de redirect_uri.
-	if !containsExactString(client.RedirectURIs, redirectURI) {
+	// Seguridad crítica OAuth 2.1: NUNCA redirigir antes de comprobar que redirect_uri pertenece al cliente.
+	if !matchesRegisteredRedirectURI(client.RedirectURIs, redirectURI) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "redirect_uri no coincide con el registro del cliente.")
 		return
 	}

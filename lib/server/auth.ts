@@ -32,8 +32,26 @@ export type ApiTokenInfo = {
 const localUser: SafeUser = { id: "local", name: "Usuario local", email: "local@misiva", role: "admin" };
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const randomToken = (bytes = 32) => randomBytes(bytes).toString("base64url");
-const normalizeOrigin = (value: string | undefined | null) => (value ?? "").trim().replace(/\/+$/, "");
+const normalizeOrigin = (value: string | undefined | null) => {
+  const trimmed = (value ?? "").trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.host) return "";
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return "";
+  }
+};
 const firstHeaderValue = (value: string | null) => (value ? value.split(",")[0].trim() : "");
+
+function requestArrivedOverHttps(request: Request): boolean {
+  const proto = firstHeaderValue(request.headers.get("x-forwarded-proto")).toLowerCase();
+  if (proto === "https") return true;
+  const cfVisitor = (request.headers.get("cf-visitor") ?? "").toLowerCase();
+  if (cfVisitor.includes('"https"')) return true;
+  return new URL(request.url).protocol === "https:";
+}
 
 export function configuredAppOrigins(): string[] {
   const raw =
@@ -51,11 +69,25 @@ export function configuredAppOrigins(): string[] {
 
 export function resolvePublicOrigin(request: Request): string {
   const configured = configuredAppOrigins();
-  if (configured.length > 0) return configured[0];
-  const proto = firstHeaderValue(request.headers.get("x-forwarded-proto"));
+  const isHttps = requestArrivedOverHttps(request);
+  if (configured.length > 0) {
+    const preferred = configured.find((item) => item.startsWith("https://")) ?? configured[0];
+    if (isHttps && preferred.startsWith("http://")) {
+      try {
+        const u = new URL(preferred);
+        if (u.hostname !== "localhost" && u.hostname !== "127.0.0.1" && u.hostname !== "[::1]") {
+          return `https://${u.host}`;
+        }
+      } catch {
+        // keep preferred
+      }
+    }
+    return preferred;
+  }
+  const proto = isHttps ? "https" : firstHeaderValue(request.headers.get("x-forwarded-proto")) || "http";
   const host = firstHeaderValue(request.headers.get("x-forwarded-host")) || firstHeaderValue(request.headers.get("host"));
   if (proto && host) return `${proto}://${host}`.replace(/\/+$/, "");
-  return normalizeOrigin(new URL(request.url).origin);
+  return normalizeOrigin(new URL(request.url).origin) || new URL(request.url).origin;
 }
 
 export function authRequired() {
@@ -128,9 +160,8 @@ export async function requireRequestUser(request: Request) {
 }
 
 function secureRequest(request: Request) {
-  const proto = firstHeaderValue(request.headers.get("x-forwarded-proto")).toLowerCase();
   const hasHttpsOrigin = configuredAppOrigins().some((item) => item.toLowerCase().startsWith("https://"));
-  return hasHttpsOrigin || proto === "https" || new URL(request.url).protocol === "https:";
+  return hasHttpsOrigin || requestArrivedOverHttps(request);
 }
 
 export function sessionCookie(token: string, expires: Date, request: Request) {

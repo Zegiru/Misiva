@@ -77,6 +77,7 @@ export async function proxyToGoBackend(
     "x-real-ip",
     "x-forwarded-proto",
     "x-forwarded-host",
+    "cf-visitor",
   ];
   for (const name of forwardNames) {
     const val = request.headers.get(name);
@@ -89,7 +90,10 @@ export async function proxyToGoBackend(
     const host = request.headers.get("host") || reqUrl.host;
     if (host) headers.set("x-forwarded-host", host);
   }
-  if (!headers.has("x-forwarded-proto")) {
+  const cfVisitor = (request.headers.get("cf-visitor") ?? "").toLowerCase();
+  if (cfVisitor.includes('"https"')) {
+    headers.set("x-forwarded-proto", "https");
+  } else if (!headers.has("x-forwarded-proto")) {
     headers.set("x-forwarded-proto", reqUrl.protocol.replace(":", ""));
   }
 
@@ -255,7 +259,7 @@ export async function goDeleteProject(id: string, auth: GoAuthContext): Promise<
     throw new Error(err.error ?? `No se pudo eliminar el proyecto (${res.status}).`);
   }
   const data = (await res.json()) as { deleted?: boolean };
-  return Boolean(data.deleted);
+  return data.deleted ?? false;
 }
 
 export async function goListAssets(auth: GoAuthContext): Promise<{ name: string; size: number; mediaType: string }[]> {

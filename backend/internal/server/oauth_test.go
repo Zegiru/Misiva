@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -100,12 +101,12 @@ func TestOAuth21MCPFlowEndToEnd(t *testing.T) {
 		t.Fatalf("debía rechazar http no-loopback: %d %v", res.StatusCode, badDCR)
 	}
 
-	// 4. Dynamic Client Registration válido (cliente público MCP ej. Claude Code / Cursor)
+	// 4. Dynamic Client Registration válido (incluyendo grant_types extra como jwt-bearer estilo Claude)
 	redirectURI := "http://127.0.0.1:54321/oauth/callback"
 	res, dcr := doJSON(t, http.MethodPost, ts.URL+"/api/v1/oauth/register", map[string]any{
 		"client_name":                "Claude Desktop",
 		"redirect_uris":              []string{redirectURI, "cursor://anysphere.cursor-mcp/oauth"},
-		"grant_types":                []string{"authorization_code", "refresh_token"},
+		"grant_types":                []string{"authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:jwt-bearer"},
 		"response_types":             []string{"code"},
 		"token_endpoint_auth_method": "none",
 	}, nil)
@@ -280,7 +281,7 @@ func TestOAuth21ClientMetadataDocumentFlow(t *testing.T) {
 			"client_id":                  cimdURL,
 			"client_name":                "VS Code Copilot MCP",
 			"client_uri":                 "https://code.visualstudio.com",
-			"redirect_uris":              []string{"vscode://vscode.mcp/oauth/callback", "http://127.0.0.1:33445/callback"},
+			"redirect_uris":              []string{"vscode://vscode.mcp/oauth/callback", "http://127.0.0.1:33418/"},
 			"token_endpoint_auth_method": "none",
 		})
 	}))
@@ -317,9 +318,11 @@ func TestOAuth21ClientMetadataDocumentFlow(t *testing.T) {
 	verifier, _ := security.RandomToken(36)
 	challenge := security.PKCEChallengeS256(verifier)
 
+	// RFC 8252 §7.3: el cliente nativo abre un puerto efímero loopback (59123) distinto del 33418 registrado en su CIMD.
+	ephemeralLoopback := "http://127.0.0.1:59123/"
 	res, consent := doJSON(t, http.MethodPost, ts.URL+"/api/v1/oauth/authorize", map[string]any{
 		"clientId":            cimdURL,
-		"redirectUri":         "vscode://vscode.mcp/oauth/callback",
+		"redirectUri":         ephemeralLoopback,
 		"state":               "cimd-state",
 		"codeChallenge":       challenge,
 		"codeChallengeMethod": "S256",
@@ -327,7 +330,7 @@ func TestOAuth21ClientMetadataDocumentFlow(t *testing.T) {
 		"approve":             true,
 	}, map[string]string{"Authorization": "Bearer " + sessionToken})
 	if res.StatusCode != http.StatusOK {
-		t.Fatalf("consentimiento con CIMD falló: %d %v", res.StatusCode, consent)
+		t.Fatalf("consentimiento con CIMD + puerto efímero loopback falló: %d %v", res.StatusCode, consent)
 	}
 	parsedRedir, _ := url.Parse(consent["redirectTo"].(string))
 	code := parsedRedir.Query().Get("code")
@@ -335,13 +338,102 @@ func TestOAuth21ClientMetadataDocumentFlow(t *testing.T) {
 	res, tok := doForm(t, ts.URL+"/api/v1/oauth/token", url.Values{
 		"grant_type":    []string{"authorization_code"},
 		"code":          []string{code},
-		"redirect_uri":  []string{"vscode://vscode.mcp/oauth/callback"},
+		"redirect_uri":  []string{ephemeralLoopback},
 		"client_id":     []string{cimdURL},
 		"code_verifier": []string{verifier},
 	}, nil)
 	if res.StatusCode != http.StatusOK || tok["access_token"] == nil {
 		t.Fatalf("intercambio token CIMD falló: %d %v", res.StatusCode, tok)
 	}
+}
+
+func TestWellKnownCIMDFallbackAndIPv4Ordering(t *testing.T) {
+	// 1. Verificar que orderIPv4First coloca IPv4 antes de IPv6 (crítico en contenedores Docker sin ruta IPv6)
+	ordered := orderIPv4First([]net.IPAddr{
+		{IP: net.ParseIP("2606:4700::6810:850a")},
+		{IP: net.ParseIP("160.79.104.10")},
+	})
+	if len(ordered) != 2 || ordered[0].String() != "160.79.104.10" {
+		t.Fatalf("orderIPv4First debía priorizar IPv4 sobre IPv6: %v", ordered)
+	}
+
+	// 2. Simular bloqueo Cloudflare 403 desde IP de VPS al consultar el CIMD oficial de Claude.ai
+	blockedClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusForbidden)
+			return rec.Result(), nil
+		}),
+	}
+
+	st, err := store.Open(context.Background(), "sqlite", "", ":memory:")
+	if err != nil {
+		t.Fatalf("abrir sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	srv := New(config.Config{
+		Host:                       "127.0.0.1",
+		Port:                       "0",
+		DBDriver:                   "sqlite",
+		SQLitePath:                 ":memory:",
+		AppOrigin:                  "http://misiva.ejemplo.com",
+		SessionDays:                30,
+		OAuthStateSecret:           []byte("0123456789abcdef0123456789abcdef"),
+		OAuthAccessTokenTTLSeconds: 3600,
+		OAuthRefreshTokenDays:      30,
+		StaticOAuthClientID:        "static_chatgpt_client",
+		StaticOAuthClientSecret:    "static_secret_123",
+	}, st)
+	srv.cimdHTTPClient = blockedClient
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// 3. Verificar promoción automática de http:// -> https:// cuando llega tras Cloudflare / Proxy HTTPS
+	res, meta := doJSON(t, http.MethodGet, ts.URL+"/.well-known/oauth-authorization-server", nil, map[string]string{
+		"Cf-Visitor": `{"scheme":"https"}`,
+	})
+	if res.StatusCode != http.StatusOK || meta["issuer"] != "https://misiva.ejemplo.com" {
+		t.Fatalf("publicOrigin debía promover http:// a https:// tras Cf-Visitor HTTPS: %v", meta)
+	}
+
+	// 4. Verificar que Claude.ai CIMD autoriza correctamente usando el respaldo verificado integrado pese al 403 saliente
+	verifier, _ := security.RandomToken(36)
+	challenge := security.PKCEChallengeS256(verifier)
+	q := url.Values{
+		"response_type":         []string{"code"},
+		"client_id":             []string{"https://claude.ai/oauth/mcp-oauth-client-metadata"},
+		"redirect_uri":          []string{"https://claude.ai/api/mcp/auth_callback"},
+		"code_challenge":        []string{challenge},
+		"code_challenge_method": []string{"S256"},
+	}
+	res, authInfo := doJSON(t, http.MethodGet, ts.URL+"/api/v1/oauth/authorize?"+q.Encode(), nil, map[string]string{
+		"Accept": "application/json",
+	})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("Claude CIMD debía resolverse con respaldo verificado ante 403 saliente: %d %v", res.StatusCode, authInfo)
+	}
+
+	// 5. Verificar que MCP_OAUTH_CLIENT_ID preconfigurado en .env también funciona
+	qStatic := url.Values{
+		"response_type":         []string{"code"},
+		"client_id":             []string{"static_chatgpt_client"},
+		"redirect_uri":          []string{"https://chatgpt.com/connector_platform_oauth_redirect"},
+		"code_challenge":        []string{challenge},
+		"code_challenge_method": []string{"S256"},
+	}
+	res, staticInfo := doJSON(t, http.MethodGet, ts.URL+"/api/v1/oauth/authorize?"+qStatic.Encode(), nil, map[string]string{
+		"Accept": "application/json",
+	})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("MCP_OAUTH_CLIENT_ID preconfigurado falló: %d %v", res.StatusCode, staticInfo)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
 
 func TestExternalGitHubOAuthLoginAndAccountLinking(t *testing.T) {

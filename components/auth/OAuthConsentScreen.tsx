@@ -1,7 +1,9 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import {
+  LuArrowLeft,
   LuBuilding2,
   LuCheck,
   LuCircleAlert,
@@ -126,8 +128,8 @@ export default function OAuthConsentScreen() {
     const parsed: OAuthQueryParams = {
       rawSearch,
       cleanNextPath: `/oauth/authorize${rawSearch}`,
-      clientId: sp.get("client_id") ?? "",
-      redirectUri: sp.get("redirect_uri") ?? "",
+      clientId: (sp.get("client_id") ?? "").trim(),
+      redirectUri: (sp.get("redirect_uri") ?? "").trim(),
       state: sp.get("state") ?? "",
       codeChallenge: sp.get("code_challenge") ?? "",
       codeChallengeMethod: sp.get("code_challenge_method") || "S256",
@@ -135,8 +137,15 @@ export default function OAuthConsentScreen() {
     };
 
     let active = true;
-    void fetchAuthorizeMeta(rawSearch)
-      .then(({ ok, data }) => {
+    const load = async () => {
+      await Promise.resolve();
+      if (!active) return;
+      if (!parsed.clientId) {
+        setParams(parsed);
+        return;
+      }
+      try {
+        const { ok, data } = await fetchAuthorizeMeta(rawSearch);
         if (!active) return;
         setParams(parsed);
         if (authErrCode) {
@@ -148,10 +157,14 @@ export default function OAuthConsentScreen() {
         }
         setMeta(data);
         setSelectedScopes(data.requestedScopes);
-      })
-      .catch(() => {
-        if (active) setFatalError("No se pudo contactar con el servidor OAuth de Misiva.");
-      });
+      } catch {
+        if (active) {
+          setParams(parsed);
+          setFatalError("No se pudo contactar con el servidor OAuth de Misiva.");
+        }
+      }
+    };
+    void load();
 
     return () => {
       active = false;
@@ -230,6 +243,34 @@ export default function OAuthConsentScreen() {
     }
   };
 
+  if (params && !params.clientId) {
+    const mcpUrl = typeof window !== "undefined" ? `${window.location.origin}/mcp` : "/mcp";
+    return (
+      <main className="misiva-shell flex min-h-screen items-center justify-center p-6">
+        <section className="w-full max-w-md rounded-3xl border border-emerald-200/80 bg-white p-8 text-center shadow-xl">
+          <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-700">
+            <LuShieldCheck className="h-6 w-6" aria-hidden />
+          </div>
+          <h1 className="text-lg font-semibold text-zinc-950">Servidor OAuth 2.1 MCP activo</h1>
+          <p className="mt-2 text-sm leading-6 text-zinc-600">
+            Esta pantalla de consentimiento la abre automáticamente su asistente de IA (Claude, ChatGPT, Cursor o VS
+            Code) al conectar el endpoint MCP:
+          </p>
+          <code className="mt-3 block overflow-x-auto rounded-xl bg-zinc-900 px-3 py-2 font-mono text-xs text-emerald-300">
+            {mcpUrl}
+          </code>
+          <Link
+            href="/"
+            className="mt-5 inline-flex items-center justify-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-brand-700"
+          >
+            <LuArrowLeft className="h-4 w-4" aria-hidden />
+            Ir al estudio Misiva
+          </Link>
+        </section>
+      </main>
+    );
+  }
+
   if (fatalError) {
     return (
       <main className="misiva-shell flex min-h-screen items-center justify-center p-6">
@@ -239,9 +280,23 @@ export default function OAuthConsentScreen() {
           </div>
           <h1 className="text-lg font-semibold text-zinc-950">No se puede autorizar este cliente MCP</h1>
           <p className="mt-2 text-sm leading-6 text-zinc-600">{fatalError}</p>
-          <p className="mt-4 rounded-xl bg-zinc-50 px-3 py-2 text-xs text-zinc-500">
-            Por seguridad OAuth 2.1, Misiva bloquea redirecciones hacia clientes no registrados o sin verificación PKCE S256.
+          {params?.clientId && (
+            <div className="mt-3 rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-left">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-zinc-400">client_id recibido</p>
+              <code className="mt-0.5 block break-all font-mono text-xs text-zinc-700">{params.clientId}</code>
+            </div>
+          )}
+          <p className="mt-4 rounded-xl bg-zinc-50 px-3 py-2 text-xs leading-5 text-zinc-500">
+            Si su plataforma de IA le solicitó un <strong>Client ID</strong> y <strong>Client Secret</strong> manuales,
+            genérelos en 1 clic desde <strong>Cuenta → Acceso MCP</strong> dentro de Misiva.
           </p>
+          <Link
+            href="/"
+            className="mt-5 inline-flex items-center justify-center gap-2 rounded-xl border border-zinc-200 bg-white px-4 py-2 text-xs font-semibold text-zinc-700 transition hover:bg-zinc-50"
+          >
+            <LuArrowLeft className="h-3.5 w-3.5" aria-hidden />
+            Abrir Misiva
+          </Link>
         </section>
       </main>
     );

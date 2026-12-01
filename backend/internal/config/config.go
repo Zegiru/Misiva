@@ -37,6 +37,9 @@ type Config struct {
 	OAuthAccessTokenTTLSeconds int
 	OAuthRefreshTokenDays      int
 	OAuthProviders             map[string]OAuthProviderConfig
+	StaticOAuthClientID        string
+	StaticOAuthClientSecret    string
+	StaticOAuthRedirectURIs    []string
 }
 
 // Load construye la configuración leyendo variables de entorno con valores seguros por defecto.
@@ -82,10 +85,7 @@ func Load() Config {
 		os.Getenv("COOLIFY_URL"),
 	)
 	appOriginsList := parseOriginsCSV(rawAppOrigins)
-	appOrigin := ""
-	if len(appOriginsList) > 0 {
-		appOrigin = appOriginsList[0]
-	}
+	appOrigin := selectPreferredOrigin(appOriginsList)
 
 	origins := parseOriginsCSV(os.Getenv("CORS_ALLOWED_ORIGINS"))
 	for _, ao := range appOriginsList {
@@ -129,6 +129,10 @@ func Load() Config {
 		refreshDays = v
 	}
 
+	staticClientID := strings.TrimSpace(os.Getenv("MCP_OAUTH_CLIENT_ID"))
+	staticClientSecret := strings.TrimSpace(os.Getenv("MCP_OAUTH_CLIENT_SECRET"))
+	staticRedirectURIs := parseRawCSV(os.Getenv("MCP_OAUTH_REDIRECT_URIS"))
+
 	return Config{
 		Host:                       host,
 		Port:                       port,
@@ -143,6 +147,9 @@ func Load() Config {
 		OAuthAccessTokenTTLSeconds: accessTTL,
 		OAuthRefreshTokenDays:      refreshDays,
 		OAuthProviders:             loadOAuthProviders(),
+		StaticOAuthClientID:        staticClientID,
+		StaticOAuthClientSecret:    staticClientSecret,
+		StaticOAuthRedirectURIs:    staticRedirectURIs,
 	}
 }
 
@@ -247,7 +254,31 @@ func buildPostgresURLFromEnv() string {
 }
 
 func normalizeOrigin(raw string) string {
-	return strings.TrimRight(strings.TrimSpace(raw), "/")
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	return scheme + "://" + u.Host
+}
+
+func selectPreferredOrigin(origins []string) string {
+	for _, o := range origins {
+		if strings.HasPrefix(strings.ToLower(o), "https://") {
+			return o
+		}
+	}
+	if len(origins) > 0 {
+		return origins[0]
+	}
+	return ""
 }
 
 func firstNonEmpty(values ...string) string {
@@ -267,6 +298,21 @@ func parseOriginsCSV(raw string) []string {
 	out := make([]string, 0, len(parts))
 	for _, p := range parts {
 		t := normalizeOrigin(p)
+		if t != "" && !contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func parseRawCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		t := strings.TrimSpace(p)
 		if t != "" && !contains(out, t) {
 			out = append(out, t)
 		}

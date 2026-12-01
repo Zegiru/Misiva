@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/zegirulabs/misiva/backend/internal/config"
+	"github.com/zegirulabs/misiva/backend/internal/security"
 	"github.com/zegirulabs/misiva/backend/internal/store"
 )
 
@@ -30,7 +32,53 @@ func New(cfg config.Config, st store.Store) *Server {
 		mux:   http.NewServeMux(),
 	}
 	s.registerRoutes()
+	s.seedConfiguredOAuthClient()
 	return s
+}
+
+func (s *Server) seedConfiguredOAuthClient() {
+	clientID := strings.TrimSpace(s.cfg.StaticOAuthClientID)
+	if clientID == "" {
+		return
+	}
+
+	redirects := make([]string, 0, len(s.cfg.StaticOAuthRedirectURIs)+10)
+	seen := make(map[string]bool)
+	addRedirect := func(uri string) {
+		u := strings.TrimSpace(uri)
+		if u != "" && validateOAuthRedirectURI(u) && !seen[u] {
+			seen[u] = true
+			redirects = append(redirects, u)
+		}
+	}
+	for _, uri := range s.cfg.StaticOAuthRedirectURIs {
+		addRedirect(uri)
+	}
+	if len(redirects) == 0 {
+		for _, defURI := range defaultManualOAuthRedirectURIs {
+			addRedirect(defURI)
+		}
+	}
+
+	authMethod := "none"
+	secretHash := ""
+	if s.cfg.StaticOAuthClientSecret != "" {
+		authMethod = "client_secret_post"
+		secretHash = security.SHA256Hex(s.cfg.StaticOAuthClientSecret)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := s.store.UpsertOAuthClient(ctx, store.OAuthClient{
+		ClientID:                clientID,
+		ClientSecretHash:        secretHash,
+		ClientName:              "Cliente MCP preconfigurado",
+		RedirectURIs:            redirects,
+		GrantTypes:              []string{"authorization_code", "refresh_token"},
+		TokenEndpointAuthMethod: authMethod,
+	}); err != nil {
+		log.Printf("[misiva-go] aviso: no se pudo registrar MCP_OAUTH_CLIENT_ID (%s): %v", clientID, err)
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -173,14 +221,24 @@ func clientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-func (s *Server) isSecureRequest(r *http.Request) bool {
-	if s.cfg.CookieSecure {
+func requestArrivedOverHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
 		return true
 	}
 	if strings.EqualFold(firstForwardedValue(r.Header.Get("X-Forwarded-Proto")), "https") {
 		return true
 	}
-	return r.TLS != nil
+	if cfVisitor := strings.ToLower(r.Header.Get("Cf-Visitor")); strings.Contains(cfVisitor, `"https"`) {
+		return true
+	}
+	return false
+}
+
+func (s *Server) isSecureRequest(r *http.Request) bool {
+	if s.cfg.CookieSecure {
+		return true
+	}
+	return requestArrivedOverHTTPS(r)
 }
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token string, expires time.Time) {

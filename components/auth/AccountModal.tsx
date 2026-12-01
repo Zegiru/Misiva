@@ -56,6 +56,19 @@ const AI_CLIENT_PRESETS: { id: AiClientPresetId; label: string }[] = [
   { id: "urlonly", label: "Solo URL (Make / ElevenLabs / Vapi)" },
 ];
 
+const DEFAULT_OAUTH_CALLBACKS = [
+  "https://chatgpt.com/connector_platform_oauth_redirect",
+  "https://platform.openai.com/apps-manage/oauth",
+  "https://claude.ai/api/mcp/auth_callback",
+  "https://claude.com/api/mcp/auth_callback",
+  "cursor://anysphere.cursor-mcp/oauth/callback",
+  "https://vscode.dev/redirect",
+  "http://127.0.0.1/callback",
+  "http://127.0.0.1/",
+  "http://localhost/callback",
+  "http://localhost/",
+];
+
 const AVAILABLE_SCOPES = [
   { id: "projects:read", label: "Leer proyectos" },
   { id: "projects:write", label: "Crear y editar mailings" },
@@ -89,6 +102,14 @@ export function AccountModal({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [mcpError, setMcpError] = useState("");
   const [busy, setBusy] = useState(false);
+
+  // Generador opcional de Client ID + Client Secret OAuth 2.1 manual (para conectores que no hacen DCR automático)
+  const [oauthClientName, setOauthClientName] = useState("Conector IA Personalizado");
+  const [customRedirectUri, setCustomRedirectUri] = useState("");
+  const [generatedOAuthClient, setGeneratedOAuthClient] = useState<{
+    clientId: string;
+    clientSecret?: string;
+  } | null>(null);
 
   // Estado Perfil y Sesiones
   const [profileName, setProfileName] = useState(user.name);
@@ -170,6 +191,48 @@ export function AccountModal({
     if (!response.ok || !result.token) return setMcpError(result.error || "No se pudo crear el token.");
     setNewToken(result.token);
     setTokens(await fetchTokens());
+  };
+
+  const createManualOAuthClient = async () => {
+    setBusy(true);
+    setMcpError("");
+    setGeneratedOAuthClient(null);
+    const redirectUris = [...DEFAULT_OAUTH_CALLBACKS];
+    const extra = customRedirectUri.trim();
+    if (extra && !redirectUris.includes(extra)) {
+      redirectUris.unshift(extra);
+    }
+    try {
+      const res = await fetch("/api/oauth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client_name: oauthClientName.trim() || "Conector IA Personalizado",
+          redirect_uris: redirectUris,
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+          token_endpoint_auth_method: "client_secret_post",
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        client_id?: string;
+        client_secret?: string;
+        error_description?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.client_id) {
+        setMcpError(data.error_description || data.error || "No se pudo registrar el cliente OAuth.");
+      } else {
+        setGeneratedOAuthClient({
+          clientId: data.client_id,
+          clientSecret: data.client_secret,
+        });
+      }
+    } catch {
+      setMcpError("Error de red al registrar el cliente OAuth.");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const revokeToken = async (id: string) => {
@@ -263,7 +326,7 @@ export function AccountModal({
         return {
           title: "Claude.ai Web, Claude Desktop y Claude Code",
           hint: oauthActive && !newToken
-            ? "En Claude.ai / Desktop vaya a Settings → Integrations → Add Custom Connector y pegue la URL, o ejecute en terminal:"
+            ? "En Claude.ai / Desktop vaya a Settings → Integrations → Add Custom Connector y pegue la URL (deje Client ID vacío para OAuth automático), o ejecute:"
             : "Comando listo para Claude Code CLI con su token personal:",
           snippet:
             oauthActive && !newToken
@@ -474,6 +537,66 @@ export function AccountModal({
                   {activeGuide.snippet}
                 </pre>
               </div>
+
+              {oauthActive && (
+                <details className="mt-2.5 rounded-xl border border-emerald-200/80 bg-white/90 p-2.5 text-xs">
+                  <summary className="cursor-pointer font-semibold text-emerald-950">
+                    ¿Su conector IA pide Client ID y Client Secret OAuth manuales? (Opcional)
+                  </summary>
+                  <p className="mt-1.5 text-[11px] leading-4 text-zinc-600">
+                    En Claude, ChatGPT, Cursor y VS Code <strong>deje vacíos Client ID y Secret</strong> para usar
+                    autodescubrimiento OAuth. Si conecta una plataforma que exige credenciales OAuth manuales, genérelas
+                    aquí (incluye callbacks de ChatGPT, Claude, Cursor, VS Code y localhost):
+                  </p>
+                  <div className="mt-2 grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
+                    <input
+                      className={inputCls}
+                      value={oauthClientName}
+                      onChange={(e) => setOauthClientName(e.target.value)}
+                      placeholder="Nombre del cliente (ej. ChatGPT)"
+                    />
+                    <input
+                      className={inputCls}
+                      value={customRedirectUri}
+                      onChange={(e) => setCustomRedirectUri(e.target.value)}
+                      placeholder="Redirect URI extra opcional (https://...)"
+                    />
+                    <Btn variant="primary" onClick={() => void createManualOAuthClient()} disabled={busy}>
+                      Generar OAuth
+                    </Btn>
+                  </div>
+                  {generatedOAuthClient && (
+                    <div className="mt-2.5 space-y-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] text-zinc-800">
+                          <strong>Client ID:</strong> {generatedOAuthClient.clientId}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void copyText("oauthCid", generatedOAuthClient.clientId)}
+                          className="rounded bg-white px-2 py-0.5 text-[11px] font-semibold text-emerald-800 shadow-2xs"
+                        >
+                          {copiedKey === "oauthCid" ? "Copiado" : "Copiar ID"}
+                        </button>
+                      </div>
+                      {generatedOAuthClient.clientSecret && (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate font-mono text-[11px] text-zinc-800">
+                            <strong>Client Secret:</strong> {generatedOAuthClient.clientSecret}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void copyText("oauthCsec", generatedOAuthClient.clientSecret ?? "")}
+                            className="shrink-0 rounded bg-white px-2 py-0.5 text-[11px] font-semibold text-emerald-800 shadow-2xs"
+                          >
+                            {copiedKey === "oauthCsec" ? "Copiado" : "Copiar Secret"}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </details>
+              )}
             </div>
 
             <div>
