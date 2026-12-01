@@ -1,5 +1,5 @@
 name: Reportar un error
-description: Algo no funciona como debería
+description: Algo no funciona como debería en el editor, backend, MCP o despliegue
 labels: ["error"]
 body:
   - type: textarea
@@ -24,7 +24,9 @@ body:
     attributes:
       label: ¿Dónde lo usa?
       options:
-        - Versión web
+        - Versión web (Docker / Coolify / Servidor propio)
+        - Versión web (Desarrollo local)
+        - Integración MCP / OAuth 2.1
         - Escritorio — Linux
         - Escritorio — Windows
         - Escritorio — macOS
@@ -33,10 +35,10 @@ body:
   - type: input
     id: cliente
     attributes:
-      label: Cliente de correo afectado (si aplica)
-      placeholder: Outlook 2019 Windows, Gmail app Android, Apple Mail iOS 18…
+      label: Cliente de correo o cliente MCP afectado (si aplica)
+      placeholder: Outlook 2019 Windows, Gmail Android, Claude Desktop, Cursor…
   - type: textarea
     id: extra
     attributes:
-      label: Capturas, HTML exportado o proyecto .json
-      description: Adjunte lo que ayude a reproducirlo. No incluya datos personales reales.
+      label: Capturas, registros (logs), HTML exportado o proyecto .json
+      description: Adjunte lo que ayude a reproducirlo. Nunca incluya contraseñas, tokens ni secretos reales.

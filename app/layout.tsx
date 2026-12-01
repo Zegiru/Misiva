@@ -13,8 +13,9 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Misiva — editor profesional de correos HTML",
-  description: "Misiva, editor visual de código abierto para crear correos HTML profesionales. Desarrollado con Claude y Codex por Zegiru Labs.",
+  title: "Misiva — Editor profesional de correos HTML",
+  description:
+    "Editor visual de código abierto para diseñar correos HTML compatibles con cualquier cliente y plataforma de envío, con servidor MCP OAuth 2.1 integrado. Desarrollado por Zegiru Labs.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

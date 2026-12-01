@@ -1,12 +1,12 @@
 ## Qué cambia
 
-<!-- Describa el cambio y enlace el issue relacionado (Cierra #123). -->
+<!-- Describa brevemente el propósito del cambio y enlace el issue relacionado (ej. Cierra #123). -->
 
-## Cómo se probó
+## Verificación
 
-- [ ] `npm run lint`, `npx tsc --noEmit` y `npm run build` pasan
-- [ ] Probado en la versión web
-- [ ] Probado en la app de escritorio (si toca `electron/` o `scripts/`)
-- [ ] Si cambia el HTML exportado: clientes de correo donde se verificó → 
+- [ ] `npm run lint`, `npm run typecheck` y `npm run build` pasan sin errores
+- [ ] `npm run go:test` pasa (si toca `backend/`, OAuth, autenticación o API)
+- [ ] Probado en navegador (y en escritorio si toca `electron/` o `scripts/`)
+- [ ] Si cambia el HTML exportado: clientes de correo verificados → 
 
 ## Capturas (si cambia la interfaz)

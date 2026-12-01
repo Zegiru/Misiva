@@ -1,8 +1,16 @@
 {
   "name": "misiva",
   "productName": "Misiva",
-  "version": "0.2.0",
-  "description": "Editor visual de código abierto para crear correos HTML compatibles con Gmail, Outlook, Apple Mail y cualquier plataforma de envío.",
+  "version": "0.3.0",
+  "description": "Editor visual open source para diseñar correos HTML compatibles con cualquier cliente y ESP, con backend en Go, servidor MCP OAuth 2.1 nativo y despliegue listo para Docker y Coolify.",
+  "homepage": "https://github.com/LeoRami99/Mailing-Studio",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LeoRami99/Mailing-Studio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/LeoRami99/Mailing-Studio/issues"
+  },
   "keywords": [
     "email",
     "html-email",
@@ -12,10 +20,16 @@
     "email-template",
     "outlook",
     "gmail",
-    "electron",
-    "nextjs",
+    "mcp",
+    "model-context-protocol",
+    "oauth2",
+    "pkce",
     "golang",
-    "mcp"
+    "nextjs",
+    "electron",
+    "docker",
+    "coolify",
+    "self-hosted"
   ],
   "license": "MIT",
   "author": "Zegiru Labs",
@@ -39,6 +53,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "typecheck": "next typegen && tsc --noEmit",
     "electron:dev": "node scripts/electron-dev.mjs",
     "electron:build": "next build && node scripts/prepare-standalone.mjs",
     "electron:start": "npm run electron:build && electron .",

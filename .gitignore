@@ -24,6 +24,7 @@
 # misc
 .DS_Store
 *.pem
+/skills
 
 # debug
 npm-debug.log*
@@ -35,7 +36,6 @@ yarn-error.log*
 .env*
 !.env.example
 !.env.production.example
-!backend/.env.example
 
 # vercel
 .vercel

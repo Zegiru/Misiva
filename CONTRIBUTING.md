@@ -1,69 +1,74 @@
-# Cómo contribuir a Misiva
+# Cómo Contribuir a Misiva
 
-¡Gracias por querer mejorar Misiva! Toda ayuda suma: reportes de errores, pruebas en clientes de correo,
-traducciones, documentación y código.
+¡Gracias por su interés en mejorar **Misiva**! Toda contribución suma: reportes de errores, pruebas en clientes de correo, mejoras de accesibilidad, documentación y nuevas funcionalidades.
 
-## Antes de empezar
+## Antes de Empezar
 
-- Busque en los *issues* si alguien ya reportó el problema o propuso la idea.
-- Para cambios grandes (un bloque nuevo, otra plataforma de envío, cambios en el modelo de datos),
-  abra primero un *issue* para acordar el enfoque.
-- Al participar acepta el [Código de conducta](CODE_OF_CONDUCT.md).
+- Revise los [*issues* abiertos](https://github.com/LeoRami99/Mailing-Studio/issues) para evitar duplicados.
+- Para cambios arquitectónicos grandes (un nuevo tipo de bloque, otra plataforma ESP, cambios en el esquema SQL o en las herramientas MCP), abra primero un *issue* para alinear el diseño.
+- Al participar en este proyecto usted acepta nuestro [Código de conducta](CODE_OF_CONDUCT.md).
 
-## Entorno de desarrollo
+## Entorno de Desarrollo
 
-Requisitos: Node.js 20.9 o superior (recomendado 22 LTS) y npm.
+**Requisitos:** [Node.js](https://nodejs.org/) 20.9+ (recomendado **22 LTS**, ver `.nvmrc`), `npm` y [Go](https://go.dev/) 1.27+ (opcional si solo trabaja sobre el editor visual en modo local).
 
 ```bash
-git clone <url-del-repositorio> misiva
-cd misiva
+git clone https://github.com/LeoRami99/Mailing-Studio.git
+cd Mailing-Studio
 npm install
-npm run dev            # versión web en http://localhost:3000
-npm run electron:dev   # versión de escritorio
+
+# Desarrollo completo en paralelo (Backend Go con SQLite + Next.js + MCP):
+npm run dev:full
+
+# O solo el editor visual local sin cuentas:
+npm run dev
 ```
 
-Antes de enviar un *pull request*:
+Antes de abrir un *Pull Request*, asegúrese de que todas las verificaciones de CI pasen localmente:
 
 ```bash
 npm run lint
-npx tsc --noEmit
+npm run typecheck
+npm run go:test
 npm run build
 ```
 
-## Guía rápida del código
+## Mapa Rápido para Colaboradores
 
-| Quiere…                                   | Toque…                                                        |
-| ----------------------------------------- | ------------------------------------------------------------- |
-| Cambiar el HTML que se exporta            | `lib/email/render.ts`                                         |
-| Agregar un tipo de bloque                 | `lib/email/types.ts`, `defaults.ts`, `render.ts`, `components/editor/Inspector.tsx` |
-| Agregar una plataforma de envío           | `lib/email/platforms.ts` (y `normalizeMergeTags` en `components/editor/Modals.tsx` para importar) |
-| Agregar una regla de revisión             | `lib/email/validate.ts`                                       |
-| Cambiar la app de escritorio              | `electron/main.cjs`, `scripts/`                               |
+| Si quiere modificar… | Archivos clave |
+| :--- | :--- |
+| Compilador de HTML / VML / modo oscuro | `lib/email/render.ts` |
+| Bloques del editor e inspector | `lib/email/types.ts`, `lib/email/defaults.ts`, `lib/email/render.ts`, `components/editor/Inspector.tsx` |
+| Plataformas de envío (ESP) y *merge tags* | `lib/email/platforms.ts`, `components/editor/Modals.tsx` |
+| Reglas de validación y entregabilidad | `lib/email/validate.ts` |
+| Herramientas, recursos y prompts MCP | `lib/mcp/server.ts`, `app/mcp/route.ts` |
+| Autenticación, OAuth 2.1, OIDC y SQL en Go | `backend/internal/server/`, `backend/internal/store/`, `backend/internal/security/` |
+| Pantalla de consentimiento y login UI | `app/oauth/authorize/page.tsx`, `components/auth/` |
+| Empaquetado de escritorio (Electron) | `electron/main.cjs`, `scripts/` |
+| Despliegue Docker / Coolify / Proxies | `Dockerfile`, `backend/Dockerfile`, `compose.yaml`, `compose.coolify.yaml`, `deploy/` |
 
-Este proyecto usa **Next.js 16**, con cambios importantes respecto a versiones anteriores. Consulte la
-documentación incluida en `node_modules/next/dist/docs/` antes de usar APIs de Next.
+> **Nota sobre Next.js 16:** Este proyecto utiliza Next.js 16 App Router. Ejecute `npm run typecheck` (`next typegen && tsc --noEmit`) para generar los tipos globales de rutas (`LayoutProps`, `PageProps`) antes de validar TypeScript en un entorno limpio.
 
-### Reglas para el HTML de correo
+## Reglas para el HTML de Correo
 
-El HTML exportado debe funcionar en Outlook de escritorio (motor de Word), Gmail y Apple Mail:
+El HTML exportado debe renderizarse correctamente en **Outlook de escritorio (motor Word)**, **Gmail (web y móvil)** y **Apple Mail**:
 
-- Maquetación con `<table role="presentation">`, nunca `flex`, `grid`, `float` ni `position`.
-- Estilos en línea; el `<style>` del `<head>` solo para media queries y modo oscuro.
-- Imágenes con `width`, `alt` y URL absoluta.
-- Si agrega sintaxis de una plataforma, enlace su documentación oficial en `platforms.ts`.
+- Maquetación basada en `<table role="presentation">`; nunca utilice `flex`, `grid`, `float` ni `position` para estructura crítica.
+- Estilos en línea (`style="..."`); la etiqueta `<style>` en `<head>` se reserva para *media queries* responsivas y soporte de modo oscuro.
+- Todas las imágenes deben incluir `width` explícito, atributo `alt` y URLs absolutas en exportación.
+- Al añadir una plataforma ESP en `lib/email/platforms.ts`, enlace su documentación oficial de variables.
 
-Si su cambio afecta el HTML exportado, pruébelo con un envío real (o con Litmus / Email on Acid) e
-indique en el PR en qué clientes lo verificó.
+## Estilo y Convenciones
 
-## Estilo
+- **TypeScript estricto** en frontend/MCP y **Go idiomático** (`gofmt` + `go vet`) sin dependencias CGO en `backend/`.
+- La interfaz de usuario y la documentación están en español claro y consistente.
+- Mensajes de commit concisos orientados a la intención del cambio.
 
-- TypeScript estricto, componentes de React con *hooks*.
-- La interfaz está en español; use textos claros y en segunda persona formal («Suba una imagen»).
-- Mensajes de commit breves y en imperativo: `Agrega bloque de video`, `Corrige botón en Outlook 2016`.
+## Publicar una Nueva Versión (Mantenedores)
 
-## Publicar una versión (mantenedores)
-
-1. Actualice `version` en `package.json` y `CHANGELOG.md`.
-2. Cree y suba la etiqueta: `git tag v0.2.0 && git push origin v0.2.0`.
-3. El flujo **Release** de GitHub Actions compila los instaladores de Linux, Windows y macOS y los
-   adjunta a un borrador de *release*. Revíselo y publíquelo.
+1. Actualice `version` en `package.json` y documente las novedades en `CHANGELOG.md`.
+2. Cree y suba la etiqueta semántica:
+   ```bash
+   git tag v0.3.0 && git push origin v0.3.0
+   ```
+3. El flujo **Release Desktop** de GitHub Actions compilará los instaladores para Linux (`.AppImage`), Windows (`.exe`) y macOS (`.dmg`) y creará un borrador en GitHub Releases listo para revisión.

@@ -5,21 +5,69 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
-  check:
+  web:
+    name: Web & MCP (Next.js)
     runs-on: ubuntu-latest
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+      NEXT_TELEMETRY_DISABLED: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: npm
-      - run: npm ci
+      - name: Instalar dependencias
+        run: npm ci --no-audit --no-fund
+      - name: ESLint
+        run: npm run lint
+      - name: TypeScript + Next.js Route Types
+        run: npm run typecheck
+      - name: Compilar producción Next.js Standalone
+        run: npm run build
+
+  backend:
+    name: Auth & OAuth 2.1 (Go)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: Go Vet
+        run: go -C backend vet ./...
+      - name: Pruebas unitarias e integración E2E
+        run: npm run go:test
+      - name: Compilar binario estático
         env:
-          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-      - run: npm run lint
-      - run: npx tsc --noEmit
-      - run: npm run build
+          CGO_ENABLED: "0"
+        run: npm run go:build
+
+  docker:
+    name: Docker & Coolify Compose
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validar compose.yaml (estándar y perfil TLS)
+        env:
+          POSTGRES_PASSWORD: ci-validation-password
+          OAUTH_STATE_SECRET: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          MISIVA_DOMAIN: misiva.example.com
+        run: |
+          docker compose config -q
+          docker compose --profile tls config -q
+      - name: Validar compose.coolify.yaml
+        env:
+          SERVICE_PASSWORD_64_POSTGRES: ci-validation-password
+          SERVICE_PASSWORD_64_OAUTHSTATE: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          SERVICE_URL_MISIVA_3000: https://misiva.example.com
+        run: docker compose -f compose.coolify.yaml config -q

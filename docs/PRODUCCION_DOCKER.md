@@ -28,6 +28,7 @@ Internet (HTTPS :443 / :80)
                             ▼
 ┌───────────────────────────────────────────────────────────┐
 │ Servicio `backend-go` (Go puro CGO_ENABLED=0, :8080)      │
+│  • Servidor Auth + OAuth 2.1 MCP + Login Social/OIDC      │
 │  • Filesystem de solo lectura (read_only: true)           │
 │  • cap_drop: ALL, no-new-privileges                       │
 │  • Sonda nativa: /app/misiva-backend -healthcheck         │
@@ -48,25 +49,26 @@ Internet (HTTPS :443 / :80)
 1. Crea una aplicación desde el repositorio Git. Elige **Docker Compose**, deja la raíz del repositorio como directorio base y carga `/compose.coolify.yaml`.
 2. Usa el modo administrado de Compose de Coolify. Si la aplicación ya existía, pulsa **Reload Compose File** para cargar la definición nueva.
 3. En **Domains**, selecciona el servicio `misiva` y el puerto interno `3000`. Usa el dominio generado por Coolify si ya lo tienes disponible. Para un dominio propio, apunta el DNS al servidor y permite tráfico entrante en los puertos TCP `80` y `443`. Si tu versión de Coolify usa un solo campo, escribe `https://misiva.tudominio.com:3000`.
-4. Guarda y pulsa **Deploy**. Abre `https://misiva.tudominio.com` en el navegador y comprueba `/api/health?ready=1`.
+4. *(Opcional)* Si deseas habilitar inicio de sesión con **Google**, **GitHub** o **OIDC / SSO**, define sus credenciales `GOOGLE_CLIENT_*`, `GITHUB_CLIENT_*` u `OIDC_*` en la pestaña **Environment Variables** de Coolify.
+5. Guarda y pulsa **Deploy**. Abre `https://misiva.tudominio.com` en el navegador y comprueba `/api/health?ready=1`.
 
-La declaración `SERVICE_URL_MISIVA_3000` en `misiva` asocia su dominio al puerto interno. Coolify genera la contraseña de PostgreSQL y conserva su valor entre despliegues. Solo `misiva` recibe tráfico del proxy.
+La declaración `SERVICE_URL_MISIVA_3000` en `misiva` asocia automáticamente tu dominio al puerto interno y configura el *issuer* OAuth 2.1 (`APP_ORIGIN`). Coolify genera y conserva entre despliegues tanto la contraseña de PostgreSQL (`SERVICE_PASSWORD_64_POSTGRES`) como el secreto de firma OAuth (`SERVICE_PASSWORD_64_OAUTHSTATE`). Solo `misiva` recibe tráfico del proxy.
 
-Si ya tienes un despliegue con datos, conserva el recurso de Coolify y su contraseña de PostgreSQL al recargar el Compose.
+---
 
-## 3. Docker Compose en tu propio servidor
+## 3. Docker Compose en tu Propio Servidor
 
 ```bash
 cp .env.production.example .env
 chmod 600 .env
-# Define POSTGRES_PASSWORD en .env con el resultado de openssl rand -base64 32.
+# Define POSTGRES_PASSWORD (openssl rand -base64 32) y OAUTH_STATE_SECRET (openssl rand -hex 32) en .env
 docker compose up -d --build
 ```
 
 Abre `http://127.0.0.1:3000` desde el servidor. Para servir por HTTPS configura `APP_ORIGIN=https://misiva.tudominio.com` y elige una opción:
 
 - **Caddy integrado.** Apunta el DNS al servidor, deja libres los puertos TCP 80 y 443, define `MISIVA_DOMAIN=misiva.tudominio.com` en `.env` y ejecuta `docker compose --profile tls up -d --build`.
-- **Proxy propio.** Apunta el proxy a `http://127.0.0.1:3000`. La plantilla [nginx.conf.example](../deploy/nginx.conf.example) incluye la configuración de `/mcp`.
+- **Proxy propio.** Apunta el proxy a `http://127.0.0.1:3000`. La plantilla [`deploy/nginx.conf.example`](../deploy/nginx.conf.example) incluye la configuración de *streaming* para `/mcp`.
 
 Para probar desde una red privada, puedes definir `MISIVA_BIND_IP` con la IP del servidor en esa red y abrir `http://IP_DEL_SERVIDOR:3000`.
 
@@ -74,17 +76,16 @@ Para probar desde una red privada, puedes definir `MISIVA_BIND_IP` con la IP del
 
 ## 4. Verificación y Sondas de Salud (*Healthchecks*)
 
-| Endpoint | Servicio | Descripción |
+| Endpoint / Comando | Servicio | Descripción |
 | :--- | :--- | :--- |
 | `GET /api/health` | `misiva` (Next.js) | Sonda de vida (*liveness*) del servidor web (`200 OK`). |
 | `GET /api/health?ready=1` | `misiva` → `backend-go` | Sonda de disponibilidad (*readiness*): verifica conexión activa entre Next.js, Go y PostgreSQL (`200` o `503`). |
-| `GET /mcp` *(navegador)* | `misiva` (MCP) | Confirma que el servidor MCP v0.2 está listo y reporta `authBackend: "go"`. |
+| `GET /mcp` *(navegador)* | `misiva` (MCP) | Confirma que el servidor MCP v0.3 está listo y reporta `authBackend: "go-oauth-2.1"`. |
+| `GET /.well-known/oauth-authorization-server` | `misiva` → `backend-go` | Verifica los metadatos públicos OAuth 2.1 (RFC 8414) con el dominio canónico. |
 | `/app/misiva-backend -healthcheck` | `backend-go` (interno) | Sonda CLI interna usada por Docker para validar `/healthz` y latencia SQL. |
-| `SELECT 1` por TCP | `postgres` (interno) | Verifica el acceso a la base de datos con el usuario y la contraseña configurados antes de iniciar Go. |
+| `pg_isready -q -h 127.0.0.1` | `postgres` (interno) | Verifica que el motor TCP de PostgreSQL acepta conexiones antes de iniciar Go. |
 
-Si Coolify marca `backend-go` como `unhealthy`, abre los **Runtime Logs** del servicio. La línea `Error iniciando almacenamiento` identifica el fallo de conexión o migración. Si falla la sonda de `postgres`, en el servidor puedes consultar su salida con `docker inspect --format '{{range .State.Health.Log}}{{println .Output}}{{end}}' <contenedor-postgres>`.
-
-Si aparece `password authentication failed` con un volumen existente, restaura en Coolify el valor de `SERVICE_PASSWORD_64_POSTGRES` que corresponde al usuario de esa base o actualiza la contraseña del rol con una sesión de administración. PostgreSQL solo aplica su contraseña de inicialización al crear la base en un volumen vacío. Conserva el volumen para preservar los datos.
+Si Coolify marca `backend-go` como `unhealthy`, abre los **Runtime Logs** del servicio: la línea `Error iniciando almacenamiento` detalla cualquier fallo de credenciales o migración. Si aparece `password authentication failed` tras reutilizar un volumen existente, restaura en Coolify el valor original de `SERVICE_PASSWORD_64_POSTGRES` (PostgreSQL solo aplica `POSTGRES_PASSWORD` al inicializar un volumen vacío).
 
 ---
 
