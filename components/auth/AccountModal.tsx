@@ -7,6 +7,7 @@ import {
   LuKeyRound,
   LuLaptop,
   LuLogOut,
+  LuPlugZap,
   LuPlus,
   LuShieldCheck,
   LuTrash2,
@@ -20,6 +21,7 @@ type TokenInfo = {
   id: string;
   name: string;
   prefix: string;
+  clientId?: string;
   scopes?: string[];
   createdAt: string;
   lastUsedAt: string | null;
@@ -47,6 +49,7 @@ const AVAILABLE_SCOPES = [
   { id: "projects:write", label: "Crear y editar mailings" },
   { id: "projects:delete", label: "Eliminar proyectos" },
   { id: "assets:read", label: "Ver biblioteca de imágenes" },
+  { id: "assets:write", label: "Gestionar activos" },
 ];
 
 export function AccountModal({
@@ -227,13 +230,23 @@ export function AccountModal({
   };
 
   const mcpEndpoint = typeof location !== "undefined" ? `${location.origin}/mcp` : "http://localhost:3000/mcp";
+  const claudeOAuthCmd = `claude mcp add --transport http misiva ${mcpEndpoint}`;
   const sampleHttpConfig = JSON.stringify(
     {
       mcpServers: {
-        misiva: {
-          url: mcpEndpoint,
-          headers: { Authorization: `Bearer ${newToken || "SU_TOKEN_MCP"}` },
-        },
+        misiva: newToken
+          ? {
+              url: mcpEndpoint,
+              headers: { Authorization: `Bearer ${newToken}` },
+            }
+          : authBackend === "go"
+            ? {
+                url: mcpEndpoint,
+              }
+            : {
+                url: mcpEndpoint,
+                headers: { Authorization: "Bearer SU_TOKEN_MCP" },
+              },
       },
     },
     null,
@@ -298,11 +311,37 @@ export function AccountModal({
         </div>
 
         {tab === "mcp" && (
-          <section className="flex flex-col gap-3">
+          <section className="flex flex-col gap-3.5">
+            {authBackend === "go" && (
+              <div className="rounded-2xl border border-emerald-200 bg-emerald-50/60 p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-950">
+                    <LuPlugZap className="h-4 w-4 text-emerald-700" aria-hidden />
+                    Conexión automática OAuth 2.1 (Sin copiar tokens)
+                  </span>
+                  <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                    PKCE S256
+                  </span>
+                </div>
+                <p className="mt-1 text-xs leading-5 text-emerald-900/80">
+                  Pegue la URL <code className="rounded bg-white/80 px-1 py-0.5 font-mono text-[11px]">{mcpEndpoint}</code> en Claude, Cursor, VS Code o ejecute:
+                </p>
+                <div className="mt-2 flex items-center gap-2">
+                  <code className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap rounded-lg border border-emerald-200/80 bg-white px-2.5 py-1.5 font-mono text-[11px] text-zinc-800">
+                    {claudeOAuthCmd}
+                  </code>
+                  <Btn onClick={() => void copyText("oauthCmd", claudeOAuthCmd)}>
+                    {copiedKey === "oauthCmd" ? <LuCheck aria-hidden /> : <LuCopy aria-hidden />}
+                    {copiedKey === "oauthCmd" ? "Copiado" : "Copiar"}
+                  </Btn>
+                </div>
+              </div>
+            )}
+
             <div>
-              <h3 className="text-sm font-semibold text-zinc-900">Tokens personales MCP</h3>
+              <h3 className="text-sm font-semibold text-zinc-900">Conexiones OAuth y Tokens personales MCP</h3>
               <p className="mt-0.5 text-xs leading-5 text-zinc-500">
-                Conecte Claude, Cursor, Windsurf o cualquier cliente MCP con permisos controlados por token.
+                Aquí aparecen tanto los clientes autorizados vía OAuth 2.1 como los tokens manuales para scripts o CI.
               </p>
             </div>
 
@@ -311,7 +350,7 @@ export function AccountModal({
                 className={inputCls}
                 value={tokenName}
                 onChange={(e) => setTokenName(e.target.value)}
-                placeholder="Nombre del cliente (ej. Claude Desktop)"
+                placeholder="Nombre para token manual (ej. Script CI)"
               />
               <select className={inputCls} value={expiresDays} onChange={(e) => setExpiresDays(e.target.value)} aria-label="Caducidad">
                 <option value="30">30 días</option>
@@ -320,7 +359,7 @@ export function AccountModal({
                 <option value="0">Sin expiración</option>
               </select>
               <Btn variant="primary" onClick={createToken} disabled={busy}>
-                <LuPlus aria-hidden /> Crear
+                <LuPlus aria-hidden /> Token
               </Btn>
             </div>
 
@@ -363,12 +402,19 @@ export function AccountModal({
 
             <div className="overflow-hidden rounded-xl border border-zinc-200/80 bg-white/70">
               {tokens.length === 0 ? (
-                <p className="p-4 text-center text-sm text-zinc-500">Todavía no hay tokens MCP activos.</p>
+                <p className="p-4 text-center text-sm text-zinc-500">Todavía no hay clientes ni tokens MCP activos.</p>
               ) : (
                 tokens.map((token) => (
                   <div key={token.id} className="flex items-center gap-3 border-b border-zinc-100 px-3 py-2.5 last:border-0">
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium text-zinc-800">{token.name}</p>
+                      <div className="flex items-center gap-2">
+                        <p className="truncate text-sm font-medium text-zinc-800">{token.name}</p>
+                        {token.clientId && (
+                          <span className="shrink-0 rounded-md bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                            OAuth 2.1
+                          </span>
+                        )}
+                      </div>
                       <p className="font-mono text-[11px] text-zinc-400">
                         {token.prefix}… · {token.lastUsedAt ? `Usado ${new Date(token.lastUsedAt).toLocaleDateString("es")}` : "Sin uso"}
                         {token.scopes?.length ? ` · [${token.scopes.join(", ")}]` : ""}
@@ -389,7 +435,7 @@ export function AccountModal({
 
             <div className="rounded-xl bg-zinc-100/85 p-3 text-xs text-zinc-600">
               <div className="flex items-center justify-between">
-                <span className="font-semibold text-zinc-800">Configuración rápida MCP (Streamable HTTP)</span>
+                <span className="font-semibold text-zinc-800">Configuración JSON MCP (Streamable HTTP)</span>
                 <button
                   type="button"
                   onClick={() => void copyText("cfg", sampleHttpConfig)}

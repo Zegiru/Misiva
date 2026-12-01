@@ -195,23 +195,26 @@ func (s *Server) handleLogoutAll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
+	providers := s.cfg.EnabledOAuthProviders()
 	p, err := s.authenticateRequest(r)
 	if err != nil || p == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"authRequired":  true,
-			"authenticated": false,
-			"backend":       "go",
-			"dbDriver":      s.store.Driver(),
-			"user":          nil,
+			"authRequired":   true,
+			"authenticated":  false,
+			"backend":        "go",
+			"dbDriver":       s.store.Driver(),
+			"user":           nil,
+			"oauthProviders": providers,
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"authRequired":  true,
-		"authenticated": true,
-		"backend":       "go",
-		"dbDriver":      s.store.Driver(),
-		"user":          p.User,
+		"authRequired":   true,
+		"authenticated":  true,
+		"backend":        "go",
+		"dbDriver":       s.store.Driver(),
+		"user":           p.User,
+		"oauthProviders": providers,
 	})
 }
 

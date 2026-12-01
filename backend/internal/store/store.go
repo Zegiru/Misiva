@@ -15,7 +15,7 @@ var (
 	ErrLastAdmin     = errors.New("no se puede degradar o desactivar al único administrador")
 )
 
-// Scopes válidos para tokens MCP y API.
+// Scopes válidos para tokens MCP y OAuth 2.1.
 const (
 	ScopeProjectsRead   = "projects:read"
 	ScopeProjectsWrite  = "projects:write"
@@ -23,6 +23,14 @@ const (
 	ScopeAssetsRead     = "assets:read"
 	ScopeAssetsWrite    = "assets:write"
 )
+
+var AllValidScopes = []string{
+	ScopeProjectsRead,
+	ScopeProjectsWrite,
+	ScopeProjectsDelete,
+	ScopeAssetsRead,
+	ScopeAssetsWrite,
+}
 
 var DefaultTokenScopes = []string{ScopeProjectsRead, ScopeProjectsWrite, ScopeAssetsRead}
 
@@ -68,6 +76,7 @@ type APITokenInfo struct {
 	ID         string     `json:"id"`
 	Name       string     `json:"name"`
 	Prefix     string     `json:"prefix"`
+	ClientID   string     `json:"clientId,omitempty"`
 	Scopes     []string   `json:"scopes"`
 	CreatedAt  time.Time  `json:"createdAt"`
 	LastUsedAt *time.Time `json:"lastUsedAt"`
@@ -76,9 +85,59 @@ type APITokenInfo struct {
 
 type VerifiedAPIToken struct {
 	TokenID   string
+	ClientID  string
 	User      User
 	Scopes    []string
 	ExpiresAt *time.Time
+}
+
+// OAuthClient representa un cliente OAuth 2.1 registrado dinámicamente (RFC 7591) para MCP.
+type OAuthClient struct {
+	ClientID                string    `json:"client_id"`
+	ClientSecretHash        string    `json:"-"`
+	ClientName              string    `json:"client_name"`
+	ClientURI               string    `json:"client_uri,omitempty"`
+	RedirectURIs            []string  `json:"redirect_uris"`
+	GrantTypes              []string  `json:"grant_types"`
+	TokenEndpointAuthMethod string    `json:"token_endpoint_auth_method"` // "none" | "client_secret_post" | "client_secret_basic"
+	CreatedAt               time.Time `json:"created_at"`
+}
+
+// OAuthAuthCode representa un código de autorización de un solo uso con PKCE S256.
+type OAuthAuthCode struct {
+	CodeHash            string
+	ClientID            string
+	UserID              string
+	RedirectURI         string
+	Scopes              []string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	Resource            string
+	ExpiresAt           time.Time
+	CreatedAt           time.Time
+}
+
+// OAuthTokenPairInput contiene los parámetros para emitir un par access_token + refresh_token.
+type OAuthTokenPairInput struct {
+	UserID           string
+	ClientID         string
+	TokenName        string
+	AccessPrefix     string
+	AccessTokenHash  string
+	RefreshTokenHash string
+	Scopes           []string
+	Resource         string
+	AccessExpiresAt  time.Time
+	RefreshExpiresAt time.Time
+}
+
+// OAuthRotatedPair devuelve los metadatos verificados tras rotar un refresh_token.
+type OAuthRotatedPair struct {
+	User     User
+	ClientID string
+	Scopes   []string
+	Resource string
+	Token    APITokenInfo
 }
 
 type Project struct {
@@ -111,6 +170,7 @@ type Store interface {
 
 	// Usuarios
 	CreateUser(ctx context.Context, name, email, company, passwordHash string) (User, error)
+	UpsertOAuthUser(ctx context.Context, provider, providerUserID, email, name, fallbackPasswordHash string) (User, bool, error)
 	GetUserByEmail(ctx context.Context, email string) (User, error)
 	GetUserByID(ctx context.Context, id string) (User, error)
 	UpdateUserProfile(ctx context.Context, id, name, email, company string) (User, error)
@@ -132,6 +192,15 @@ type Store interface {
 	ListAPITokens(ctx context.Context, userID string) ([]APITokenInfo, error)
 	RevokeAPIToken(ctx context.Context, userID, tokenID string) (bool, error)
 	VerifyAPITokenHash(ctx context.Context, tokenHash string) (VerifiedAPIToken, error)
+
+	// Servidor OAuth 2.1 (MCP Dynamic Client Registration, PKCE S256 y Refresh Tokens)
+	CreateOAuthClient(ctx context.Context, client OAuthClient) (OAuthClient, error)
+	GetOAuthClient(ctx context.Context, clientID string) (OAuthClient, error)
+	CreateOAuthAuthCode(ctx context.Context, code OAuthAuthCode) error
+	ConsumeOAuthAuthCode(ctx context.Context, codeHash string) (OAuthAuthCode, error)
+	CreateOAuthTokenPair(ctx context.Context, in OAuthTokenPairInput) (APITokenInfo, error)
+	RotateOAuthRefreshToken(ctx context.Context, oldRefreshHash string, next OAuthTokenPairInput) (OAuthRotatedPair, error)
+	RevokeOAuthTokenByHash(ctx context.Context, tokenHash string) error
 
 	// Protección contra fuerza bruta
 	AllowAuthAttempt(ctx context.Context, keyHash string, maxAttempts int, window, blockDuration time.Duration) (bool, error)

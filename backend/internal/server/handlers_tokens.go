@@ -168,6 +168,7 @@ func (s *Server) handleVerifyMCPToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"valid":     true,
 		"tokenId":   verified.TokenID,
+		"clientId":  verified.ClientID,
 		"user":      verified.User,
 		"scopes":    verified.Scopes,
 		"expiresAt": verified.ExpiresAt,

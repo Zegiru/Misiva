@@ -1,113 +1,78 @@
-# Backend de Autenticación, Usuarios y Persistencia en Go
+# Backend en Go: Autenticación, OAuth 2.1 MCP y Persistencia
 
-El directorio [`backend/`](../backend) contiene un servidor HTTP independiente escrito en **Go** (biblioteca estándar `net/http` + `database/sql`), diseñado para ejecutarse en paralelo a Next.js con latencias por debajo del milisegundo y cero dependencias de CGO (`CGO_ENABLED=0`).
+El directorio [`backend/`](../backend) contiene un servidor HTTP independiente escrito en **Go nativo** (biblioteca estándar `net/http` + `database/sql` + `crypto/*`), diseñado para ejecutarse en paralelo a Next.js con latencias por debajo del milisegundo y cero dependencias de CGO (`CGO_ENABLED=0`).
+
+Además de gestionar usuarios, sesiones y proyectos, actúa como **Servidor de Autorización OAuth 2.1 completo para MCP** (RFC 9728, RFC 8414, RFC 7591, PKCE `S256`, Refresh Token Rotation y RFC 7009) y soporta **inicio de sesión social / corporativo OAuth 2.0 nativo** con **Google**, **GitHub** y cualquier proveedor **OIDC / SSO**.
 
 ---
 
 ## 1. Inicio Rápido
 
-### Desarrollo en paralelo (Go + Next.js en un solo comando)
-
-Desde la raíz del proyecto:
-
 ```bash
-npm run dev:full
-```
-
-Esto inicia simultáneamente:
-- **Backend en Go** en `http://127.0.0.1:8080` usando **SQLite** en `storage/misiva.db` (se crea y migra solo).
-- **Frontend Next.js** en `http://localhost:3000` conectado vía `GO_BACKEND_URL=http://127.0.0.1:8080`.
-
-### Comandos individuales del backend en Go
-
-```bash
-npm run go:dev      # Ejecuta el servidor Go en modo desarrollo (:8080)
-npm run go:test     # Ejecuta todas las pruebas unitarias e integrales en Go
-npm run go:build    # Compila el binario en backend/bin/misiva-backend
+npm run dev:full    # Levanta Go (:8080 con SQLite) + Next.js (:3000) simultáneamente
+npm run go:dev      # Ejecuta solo el servidor Go (:8080)
+npm run go:test     # Ejecuta pruebas unitarias y E2E (Auth + OAuth 2.1 PKCE + GitHub OAuth)
+npm run go:build    # Compila el binario estático en backend/bin/misiva-backend
 ```
 
 ---
 
-## 2. Variables de Entorno (`backend/.env.example`)
+## 2. Variables de Entorno
 
+### Motor Principal y Base de Datos
 | Variable | Descripción | Valor por defecto |
 | --- | --- | --- |
-| `GO_HOST` | Interfaz de red donde escucha el servicio Go. | `127.0.0.1` |
-| `GO_PORT` | Puerto HTTP del servicio Go. | `8080` |
-| `DB_DRIVER` | Motor SQL: `sqlite` o `postgres` (autodetecta `postgres` si hay `DATABASE_URL`). | `sqlite` |
-| `SQLITE_PATH` | Ruta del archivo SQLite cuando `DB_DRIVER=sqlite`. Activa WAL y `foreign_keys=ON`. | `../storage/misiva.db` |
-| `DATABASE_URL` | Cadena de conexión PostgreSQL cuando `DB_DRIVER=postgres`. | *(vacío)* |
-| `APP_ORIGIN` | Origen público autorizado para validación CSRF y cookies `Secure`. | `http://localhost:3000` |
-| `CORS_ALLOWED_ORIGINS` | Lista separada por comas de orígenes permitidos en CORS. | `http://localhost:3000,http://127.0.0.1:3000` |
-| `SESSION_DAYS` | Duración en días de las sesiones interactivas. | `30` |
-| `COOKIE_SECURE` | `1` fuerza el atributo `Secure` en la cookie `misiva_session`. | Automático según HTTPS |
+| `GO_HOST` / `GO_PORT` | Interfaz y puerto donde escucha el servicio Go. | `127.0.0.1` / `8080` |
+| `DB_DRIVER` | `sqlite` o `postgres` (autodetecta `postgres` si hay `DATABASE_URL` o `POSTGRES_HOST`). | `sqlite` |
+| `SQLITE_PATH` | Archivo SQLite en modo desarrollo (`WAL` + `foreign_keys=ON`). | `../storage/misiva.db` |
+| `DATABASE_URL` / `POSTGRES_*` | Conexión PostgreSQL (escapa contraseñas con caracteres especiales de forma segura). | — |
+| `APP_ORIGIN` | Origen público canónico para issuer OAuth 2.1, CSRF y cookies `Secure` (en Coolify autodetecta `SERVICE_URL_MISIVA_3000`). | `http://localhost:3000` |
+| `SESSION_DAYS` | Duración en días de sesiones interactivas. | `30` |
+
+### Servidor OAuth 2.1 (MCP) y Proveedores Externos OAuth 2.0
+| Variable | Descripción | Valor por defecto |
+| --- | --- | --- |
+| `OAUTH_STATE_SECRET` | Secreto HMAC-SHA256 (>= 32 bytes) para firmar cookies temporales `misiva_oauth_state` (en Coolify se autogenera con `SERVICE_PASSWORD_64_OAUTHSTATE`). | Efímero aleatorio en dev |
+| `OAUTH_ACCESS_TOKEN_TTL_SECONDS` | Tiempo de vida en segundos de los `access_token` emitidos vía OAuth 2.1. | `3600` (1 h) |
+| `OAUTH_REFRESH_TOKEN_DAYS` | Tiempo de vida en días de los `refresh_token` rotativos. | `30` |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Activa el botón **Continuar con Google**. Callback: `<APP_ORIGIN>/api/auth/oauth/google/callback`. | *(desactivado)* |
+| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | Activa el botón **Continuar con GitHub** (verifica correos privados en `/user/emails`). Callback: `<APP_ORIGIN>/api/auth/oauth/github/callback`. | *(desactivado)* |
+| `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_AUTH_URL`, `OIDC_TOKEN_URL`, `OIDC_USERINFO_URL` | Activa login SSO genérico (`OIDC_DISPLAY_NAME`, `OIDC_SCOPES`). Callback: `<APP_ORIGIN>/api/auth/oauth/oidc/callback`. | *(desactivado)* |
 
 ---
 
-## 3. Modelo de Seguridad y Base de Datos
+## 3. Modelo de Seguridad y Tablas SQL
 
-### Criptografía y Sesiones
-- **Contraseñas**: Hashing **Argon2id** (`m=19456 KiB, t=2, p=1, keyLen=32`) almacenado en formato estándar PHC (`$argon2id$v=19$m=19456,t=2,p=1$...`). Es **100 % compatible** con los hashes generados previamente por `@node-rs/argon2`.
-- **Sesiones**: Tokens aleatorios de 256 bits (`crypto/rand` en Base64URL). En la base de datos **nunca se guarda el token en claro**, únicamente su resumen `SHA-256` (`token_hash`). Se entregan simultáneamente en cookie `HttpOnly; SameSite=Lax` (`misiva_session`) y como `sessionToken` para clientes API.
-- **Tokens MCP (`misiva_mcp_...`)**: Prefijo identificable de 22 caracteres + secreto aleatorio de 288 bits, hash `SHA-256` en base de datos, **scopes granulares** y fecha de expiración opcional.
-- **Protección contra Fuerza Bruta**: Tabla `auth_attempts` transaccional por `SHA-256(scope + IP + email)`. Bloquea temporalmente durante 15 minutos tras superar el umbral (5 intentos en registro, 10 en login) y se limpia al iniciar sesión con éxito.
-- **Primer Usuario Administrador**: Al crear la primera cuenta sobre una base vacía, recibe automáticamente el rol `admin`. El sistema impide degradar, suspender o borrar al último administrador activo.
+1. **Contraseñas Argon2id**: Parámetros OWASP (`m=19456 KiB, t=2, p=1, keyLen=32`) compatibles con `@node-rs/argon2`.
+2. **PKCE `S256` obligatorio (RFC 7636)**: Verificación en tiempo constante (`subtle.ConstantTimeCompare`). Los códigos de autorización (`oauth_auth_codes`) expiran en **5 minutos** y se marcan atómicamente como usados en transacción SQL (`used_at`) para impedir ataques de repetición (*replay*).
+3. **Validación estricta de `redirect_uris` (RFC 8252 / OAuth 2.1)**: El registro dinámico de clientes rechaza esquemas peligrosos (`javascript:`, `data:`, `file:`) y HTTP sin TLS fuera de loopback (`localhost`, `127.0.0.1`, `[::1]`), permitiendo `https://` y esquemas nativos de escritorio (`cursor://`, `claude://`, `vscode://`).
+4. **Rotación atómica de Refresh Tokens**: Cada uso de `grant_type=refresh_token` revoca inmediatamente el `refresh_token` anterior y su `access_token` vinculado antes de emitir un par nuevo.
+5. **Vinculación segura de identidades (`oauth_identities`)**: Solo vincula cuentas por correo cuando el proveedor externo confirma que el correo está verificado (`email_verified: true` o correo verificado en GitHub `/user/emails`).
 
-### Tablas Migradas Automáticamente
-1. `users`: `id`, `name`, `email` (único), `company`, `password_hash`, `role` (`admin`|`member`), `active`, `created_at`, `updated_at`.
-2. `sessions`: `id`, `user_id`, `token_hash`, `user_agent`, `ip_address`, `created_at`, `last_seen_at`, `expires_at`.
-3. `api_tokens`: `id`, `user_id`, `name`, `token_prefix`, `token_hash`, `scopes`, `created_at`, `last_used_at`, `expires_at`, `revoked_at`.
-4. `projects`: `(user_id, id)` PK compuesta, `name`, `doc` (`JSONB` en Postgres / `TEXT` en SQLite), `updated_at` (`BIGINT` ms).
-5. `upload_assets`: `(user_id, name)` PK compuesta, `size_bytes`, `media_type`, `created_at`.
-6. `auth_attempts`: `key_hash`, `attempts`, `window_started_at`, `blocked_until`.
-7. `audit_logs`: `id`, `user_id`, `action`, `ip_address`, `metadata`, `created_at`.
+### Esquema Migrado Automáticamente (SQLite y PostgreSQL)
+- `users`, `sessions`, `api_tokens` (incluye `client_id` para tokens OAuth 2.1)
+- `oauth_identities` (`provider`, `provider_user_id`, `user_id`, `email`)
+- `oauth_clients` (clientes MCP registrados dinámicamente vía RFC 7591)
+- `oauth_auth_codes` (códigos temporales de un solo uso con desafío PKCE `S256`)
+- `oauth_refresh_tokens` (tokens de refresco rotativos vinculados a `api_tokens`)
+- `projects`, `upload_assets`, `auth_attempts`, `audit_logs`
 
 ---
 
-## 4. Referencia de Endpoints REST (`/api/v1`)
+## 4. Referencia de Endpoints OAuth 2.1 y Autenticación
 
-### Salud
-| Método | Ruta | Auth | Descripción |
-| --- | --- | --- | --- |
-| `GET` | `/healthz` o `/api/v1/health` | Pública | Estado del servidor, driver activo (`sqlite`/`postgres`) y latencia de base de datos. |
+### Servidor de Autorización OAuth 2.1 (Expuesto en Next.js y en Go)
+| Ruta Pública (Next.js) | Ruta Interna (Go) | Estándar / Descripción |
+| --- | --- | --- |
+| `GET /.well-known/oauth-protected-resource` y `/mcp` | `GET /api/v1/oauth/protected-resource` | **RFC 9728**: Declara el recurso `/mcp`, scopes y servidor de autorización. |
+| `GET /.well-known/oauth-authorization-server` | `GET /api/v1/oauth/metadata` | **RFC 8414**: Publica endpoints de autorización, token, registro y revocación. |
+| `POST /api/oauth/register` | `POST /api/v1/oauth/register` | **RFC 7591**: Registro dinámico de clientes públicos (`none`) o confidenciales (`client_secret_basic` / `client_secret_post`). |
+| `GET /oauth/authorize` (UI) + `GET/POST /api/oauth/authorize` | `GET/POST /api/v1/oauth/authorize` | **OAuth 2.1 Consent**: Valida `client_id`, coincidencia exacta de `redirect_uri` y `code_challenge` `S256`; emite código de un solo uso. |
+| `POST /api/oauth/token` | `POST /api/v1/oauth/token` | **OAuth 2.1 Token**: Soporta `authorization_code` (verifica PKCE `S256`) y `refresh_token` (rotación atómica). |
+| `POST /api/oauth/revoke` | `POST /api/v1/oauth/revoke` | **RFC 7009**: Revoca un `access_token` o `refresh_token` y su par vinculado. |
 
-### Autenticación, Perfil y Sesiones
-| Método | Ruta | Auth | Descripción |
-| --- | --- | --- | --- |
-| `POST` | `/api/v1/auth/register` | Pública | Crea cuenta (`name`, `email`, `company?`, `password` >= 12 chars) e inicia sesión. |
-| `POST` | `/api/v1/auth/login` | Pública | Autentica credenciales y emite cookie `misiva_session` + `sessionToken`. |
-| `POST` | `/api/v1/auth/logout` | Pública | Revoca la sesión actual y limpia la cookie. |
-| `POST` | `/api/v1/auth/logout-all` | Sesión | Cierra todas las demás sesiones activas del usuario. |
-| `GET` | `/api/v1/auth/session` | Opcional | Devuelve `{ authRequired, authenticated, backend: "go", dbDriver, user }`. |
-| `GET` | `/api/v1/auth/me` | Sesión / Token | Devuelve los datos del usuario autenticado. |
-| `PATCH` | `/api/v1/auth/me` | Sesión | Actualiza `name`, `email` o `company`. |
-| `POST` | `/api/v1/auth/password` | Sesión | Cambia la contraseña (`currentPassword`, `newPassword`) y cierra otras sesiones. |
-| `GET` | `/api/v1/auth/sessions` | Sesión | Lista sesiones activas marcando `current: true` en la sesión actual. |
-| `DELETE` | `/api/v1/auth/sessions/{id}` | Sesión | Revoca una sesión específica por su ID. |
-
-### Tokens MCP e Introspección
-| Método | Ruta | Auth | Descripción |
-| --- | --- | --- | --- |
-| `GET` | `/api/v1/auth/tokens` | Sesión | Lista tokens MCP activos del usuario con sus `scopes` y último uso. |
-| `POST` | `/api/v1/auth/tokens` | Sesión | Crea un token (`name`, `scopes[]`, `expiresInDays?`). Devuelve el valor completo una única vez. |
-| `DELETE` | `/api/v1/auth/tokens/{id}` | Sesión | Revoca inmediatamente un token MCP (también acepta `DELETE /api/v1/auth/tokens` con `{ id }`). |
-| `POST` | `/api/v1/mcp/verify` | Bearer MCP | Valida un token `misiva_mcp_...` y devuelve `{ valid, tokenId, user, scopes, expiresAt }`. |
-
-### Proyectos y Multimedia (Soportan Sesión y Tokens MCP con Scopes)
-| Método | Ruta | Scope requerido | Descripción |
-| --- | --- | --- | --- |
-| `GET` | `/api/v1/projects` | `projects:read` | Lista todos los mailings del usuario ordenados por `updatedAt DESC`. |
-| `GET` | `/api/v1/projects/{id}` | `projects:read` | Obtiene el proyecto completo por su ID. |
-| `PUT` | `/api/v1/projects` | `projects:write` | Crea o actualiza un proyecto. Acepta `expectedUpdatedAt` (devuelve `409` si cambió). |
-| `DELETE` | `/api/v1/projects/{id}` | `projects:delete` | Elimina un proyecto del usuario. |
-| `GET` | `/api/v1/assets` | `assets:read` | Lista los metadatos de imágenes subidas por el usuario. |
-| `POST` | `/api/v1/assets` | `assets:write` | Registra una imagen subida asociada a la cuenta. |
-| `DELETE` | `/api/v1/assets/{name}` | `assets:write` | Elimina el registro de propiedad de una imagen. |
-
-### Administración (Solo rol `admin`)
-| Método | Ruta | Auth | Descripción |
-| --- | --- | --- | --- |
-| `GET` | `/api/v1/users` | Admin | Lista usuarios con conteo de proyectos, sesiones activas y tokens MCP. |
-| `PATCH` | `/api/v1/users/{id}` | Admin | Cambia `role` (`admin`\|`member`) o `active` (`true`\|`false`). Suspender cierra sesiones al instante. |
-| `DELETE` | `/api/v1/users/{id}` | Admin | Elimina un usuario y todos sus recursos en cascada. |
-| `GET` | `/api/v1/audit-logs` | Admin | Consulta eventos recientes de seguridad (`?limit=50`). |
+### Login Externo OAuth 2.0 (Google / GitHub / OIDC)
+| Ruta Pública (Next.js) | Ruta Interna (Go) | Descripción |
+| --- | --- | --- |
+| `GET /api/auth/oauth/{provider}?next=...` | `GET /api/v1/auth/oauth/{provider}` | Genera `state` + PKCE `S256` firmado con HMAC-SHA256 en cookie `HttpOnly` y redirige `302` al proveedor. |
+| `GET /api/auth/oauth/{provider}/callback` | `GET /api/v1/auth/oauth/{provider}/callback` | Verifica firma + PKCE, obtiene correo verificado, vincula/crea usuario, emite sesión `misiva_session` y redirige a `next` (ej. `/` o `/oauth/authorize?...`). |

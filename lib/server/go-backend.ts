@@ -8,6 +8,7 @@ const UPSTREAM_TIMEOUT_MS = 15_000;
 export interface GoVerifiedMcpToken {
   valid: boolean;
   tokenId: string;
+  clientId?: string;
   user: SafeUser & { company?: string; active?: boolean };
   scopes: string[];
   expiresAt?: string | null;
@@ -49,12 +50,12 @@ export function authContextFromRequest(request: Request): GoAuthContext {
 
 /**
  * Reenvía una petición desde un Route Handler de Next.js al backend en Go,
- * preservando cookies de sesión, cabeceras de proxy inverso y respuestas Set-Cookie.
+ * preservando cookies, cabeceras de proxy inverso, redirecciones 302 OAuth y Set-Cookie.
  */
 export async function proxyToGoBackend(
   request: Request,
   path: string,
-  init?: { method?: string; body?: string | null },
+  init?: { method?: string; body?: string | null; corsWildcard?: boolean; forceJsonAccept?: boolean },
 ): Promise<Response> {
   const base = goBackendUrl();
   if (!base) {
@@ -62,11 +63,15 @@ export async function proxyToGoBackend(
   }
 
   const method = init?.method ?? request.method;
+  const reqUrl = new URL(request.url);
   const headers = new Headers();
   const forwardNames = [
     "cookie",
     "authorization",
     "content-type",
+    "accept",
+    "origin",
+    "sec-fetch-site",
     "user-agent",
     "x-forwarded-for",
     "x-real-ip",
@@ -77,9 +82,15 @@ export async function proxyToGoBackend(
     const val = request.headers.get(name);
     if (val) headers.set(name, val);
   }
+  if (init?.forceJsonAccept) {
+    headers.set("accept", "application/json");
+  }
   if (!headers.has("x-forwarded-host")) {
-    const host = request.headers.get("host");
+    const host = request.headers.get("host") || reqUrl.host;
     if (host) headers.set("x-forwarded-host", host);
+  }
+  if (!headers.has("x-forwarded-proto")) {
+    headers.set("x-forwarded-proto", reqUrl.protocol.replace(":", ""));
   }
 
   const hasBody = method !== "GET" && method !== "HEAD";
@@ -91,6 +102,7 @@ export async function proxyToGoBackend(
       method,
       headers,
       body: hasBody ? body : undefined,
+      redirect: "manual",
       cache: "no-store",
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
@@ -102,9 +114,26 @@ export async function proxyToGoBackend(
   }
 
   const responseHeaders = new Headers({
-    "Content-Type": upstream.headers.get("content-type") ?? "application/json; charset=utf-8",
     "Cache-Control": "no-store",
   });
+  const contentType = upstream.headers.get("content-type");
+  if (contentType) {
+    responseHeaders.set("Content-Type", contentType);
+  } else if (upstream.status < 300 || upstream.status >= 400) {
+    responseHeaders.set("Content-Type", "application/json; charset=utf-8");
+  }
+
+  for (const passHeader of ["location", "www-authenticate", "pragma"]) {
+    const val = upstream.headers.get(passHeader);
+    if (val) responseHeaders.set(passHeader, val);
+  }
+
+  if (init?.corsWildcard) {
+    responseHeaders.set("Access-Control-Allow-Origin", "*");
+    responseHeaders.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    responseHeaders.set("Access-Control-Allow-Headers", "Content-Type, Authorization, MCP-Protocol-Version");
+  }
+
   const setCookies = upstream.headers.getSetCookie?.() ?? [];
   for (const cookie of setCookies) {
     responseHeaders.append("Set-Cookie", cookie);
@@ -112,6 +141,13 @@ export async function proxyToGoBackend(
   if (setCookies.length === 0) {
     const singleCookie = upstream.headers.get("set-cookie");
     if (singleCookie) responseHeaders.set("Set-Cookie", singleCookie);
+  }
+
+  if (upstream.status >= 300 && upstream.status < 400) {
+    return new Response(null, {
+      status: upstream.status,
+      headers: responseHeaders,
+    });
   }
 
   return new Response(await upstream.text(), {

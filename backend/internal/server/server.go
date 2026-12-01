@@ -41,12 +41,27 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 
-	// Autenticación y sesiones
+	// Servidor OAuth 2.1 nativo para clientes MCP (RFC 9728, RFC 8414, RFC 7591, PKCE S256, RFC 7009)
+	s.mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.handleOAuthProtectedResource)
+	s.mux.HandleFunc("GET /.well-known/oauth-protected-resource/{rest...}", s.handleOAuthProtectedResource)
+	s.mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.handleOAuthAuthorizationServer)
+	s.mux.HandleFunc("GET /.well-known/oauth-authorization-server/{rest...}", s.handleOAuthAuthorizationServer)
+	s.mux.HandleFunc("GET /api/v1/oauth/protected-resource", s.handleOAuthProtectedResource)
+	s.mux.HandleFunc("GET /api/v1/oauth/metadata", s.handleOAuthAuthorizationServer)
+	s.mux.HandleFunc("POST /api/v1/oauth/register", s.handleOAuthRegister)
+	s.mux.HandleFunc("GET /api/v1/oauth/authorize", s.handleOAuthAuthorizeInfo)
+	s.mux.HandleFunc("POST /api/v1/oauth/authorize", s.requireSessionAuth(s.handleOAuthAuthorizeSubmit))
+	s.mux.HandleFunc("POST /api/v1/oauth/token", s.handleOAuthToken)
+	s.mux.HandleFunc("POST /api/v1/oauth/revoke", s.handleOAuthRevoke)
+
+	// Autenticación y sesiones (correo/contraseña + proveedores OAuth externos Google / GitHub / OIDC)
 	s.mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("POST /api/v1/auth/logout-all", s.requireAuth(s.handleLogoutAll))
 	s.mux.HandleFunc("GET /api/v1/auth/session", s.handleSession)
+	s.mux.HandleFunc("GET /api/v1/auth/oauth/{provider}", s.handleExternalOAuthStart)
+	s.mux.HandleFunc("GET /api/v1/auth/oauth/{provider}/callback", s.handleExternalOAuthCallback)
 
 	// Perfil y seguridad de la cuenta
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleGetMe))
@@ -96,7 +111,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":      "ok",
 		"service":     "misiva-go-backend",
-		"version":     "0.2.0",
+		"version":     "0.3.0",
 		"dbDriver":    s.store.Driver(),
 		"dbLatencyMs": latencyMs,
 		"timestamp":   time.Now().UTC().Format(time.RFC3339),
@@ -235,13 +250,19 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 		allowedSet[strings.ToLower(o)] = true
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
-		if origin != "" && allowedSet[strings.ToLower(origin)] {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Credentials", "true")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
-			w.Header().Set("Vary", "Origin")
+		if isPublicOAuthCORSPath(r.URL.Path) {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, MCP-Protocol-Version")
+		} else {
+			origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
+			if origin != "" && allowedSet[strings.ToLower(origin)] {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
+				w.Header().Set("Vary", "Origin")
+			}
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

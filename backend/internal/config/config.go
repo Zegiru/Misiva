@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/rand"
 	"net"
 	"net/url"
 	"os"
@@ -9,17 +10,33 @@ import (
 	"strings"
 )
 
+// OAuthProviderConfig define un proveedor externo OAuth 2.0 / OIDC (Google, GitHub, SSO).
+type OAuthProviderConfig struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	ClientID     string   `json:"-"`
+	ClientSecret string   `json:"-"`
+	AuthURL      string   `json:"-"`
+	TokenURL     string   `json:"-"`
+	UserInfoURL  string   `json:"-"`
+	Scopes       []string `json:"-"`
+}
+
 // Config centraliza toda la configuración del backend en Go de Misiva.
 type Config struct {
-	Host           string
-	Port           string
-	DBDriver       string // "sqlite" o "postgres"
-	DatabaseURL    string
-	SQLitePath     string
-	AppOrigin      string
-	AllowedOrigins []string
-	SessionDays    int
-	CookieSecure   bool
+	Host                       string
+	Port                       string
+	DBDriver                   string // "sqlite" o "postgres"
+	DatabaseURL                string
+	SQLitePath                 string
+	AppOrigin                  string
+	AllowedOrigins             []string
+	SessionDays                int
+	CookieSecure               bool
+	OAuthStateSecret           []byte
+	OAuthAccessTokenTTLSeconds int
+	OAuthRefreshTokenDays      int
+	OAuthProviders             map[string]OAuthProviderConfig
 }
 
 // Load construye la configuración leyendo variables de entorno con valores seguros por defecto.
@@ -95,21 +112,105 @@ func Load() Config {
 		}
 	}
 
+	stateSecret := []byte(strings.TrimSpace(os.Getenv("OAUTH_STATE_SECRET")))
+	if len(stateSecret) < 32 {
+		ephemeral := make([]byte, 32)
+		_, _ = rand.Read(ephemeral)
+		stateSecret = ephemeral
+	}
+
+	accessTTL := 3600
+	if v, err := strconv.Atoi(os.Getenv("OAUTH_ACCESS_TOKEN_TTL_SECONDS")); err == nil && v >= 300 && v <= 86400*30 {
+		accessTTL = v
+	}
+
+	refreshDays := 30
+	if v, err := strconv.Atoi(os.Getenv("OAUTH_REFRESH_TOKEN_DAYS")); err == nil && v >= 1 && v <= 365 {
+		refreshDays = v
+	}
+
 	return Config{
-		Host:           host,
-		Port:           port,
-		DBDriver:       driver,
-		DatabaseURL:    dbURL,
-		SQLitePath:     sqlitePath,
-		AppOrigin:      appOrigin,
-		AllowedOrigins: origins,
-		SessionDays:    sessionDays,
-		CookieSecure:   cookieSecure,
+		Host:                       host,
+		Port:                       port,
+		DBDriver:                   driver,
+		DatabaseURL:                dbURL,
+		SQLitePath:                 sqlitePath,
+		AppOrigin:                  appOrigin,
+		AllowedOrigins:             origins,
+		SessionDays:                sessionDays,
+		CookieSecure:               cookieSecure,
+		OAuthStateSecret:           stateSecret,
+		OAuthAccessTokenTTLSeconds: accessTTL,
+		OAuthRefreshTokenDays:      refreshDays,
+		OAuthProviders:             loadOAuthProviders(),
 	}
 }
 
 func (c Config) Addr() string {
 	return net.JoinHostPort(c.Host, c.Port)
+}
+
+// EnabledOAuthProviders devuelve los proveedores externos configurados en orden determinista.
+func (c Config) EnabledOAuthProviders() []OAuthProviderConfig {
+	order := []string{"google", "github", "oidc"}
+	out := make([]OAuthProviderConfig, 0, len(c.OAuthProviders))
+	for _, key := range order {
+		if p, ok := c.OAuthProviders[key]; ok {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func loadOAuthProviders() map[string]OAuthProviderConfig {
+	providers := make(map[string]OAuthProviderConfig)
+
+	if id, sec := strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")), strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET")); id != "" && sec != "" {
+		providers["google"] = OAuthProviderConfig{
+			ID:           "google",
+			Name:         "Google",
+			ClientID:     id,
+			ClientSecret: sec,
+			AuthURL:      firstNonEmpty(os.Getenv("GOOGLE_AUTH_URL"), "https://accounts.google.com/o/oauth2/v2/auth"),
+			TokenURL:     firstNonEmpty(os.Getenv("GOOGLE_TOKEN_URL"), "https://oauth2.googleapis.com/token"),
+			UserInfoURL:  firstNonEmpty(os.Getenv("GOOGLE_USERINFO_URL"), "https://openidconnect.googleapis.com/v1/userinfo"),
+			Scopes:       []string{"openid", "email", "profile"},
+		}
+	}
+
+	if id, sec := strings.TrimSpace(os.Getenv("GITHUB_CLIENT_ID")), strings.TrimSpace(os.Getenv("GITHUB_CLIENT_SECRET")); id != "" && sec != "" {
+		providers["github"] = OAuthProviderConfig{
+			ID:           "github",
+			Name:         "GitHub",
+			ClientID:     id,
+			ClientSecret: sec,
+			AuthURL:      firstNonEmpty(os.Getenv("GITHUB_AUTH_URL"), "https://github.com/login/oauth/authorize"),
+			TokenURL:     firstNonEmpty(os.Getenv("GITHUB_TOKEN_URL"), "https://github.com/login/oauth/access_token"),
+			UserInfoURL:  firstNonEmpty(os.Getenv("GITHUB_USERINFO_URL"), "https://api.github.com/user"),
+			Scopes:       []string{"read:user", "user:email"},
+		}
+	}
+
+	oidcID := strings.TrimSpace(os.Getenv("OIDC_CLIENT_ID"))
+	oidcSec := strings.TrimSpace(os.Getenv("OIDC_CLIENT_SECRET"))
+	oidcAuth := strings.TrimSpace(os.Getenv("OIDC_AUTH_URL"))
+	oidcToken := strings.TrimSpace(os.Getenv("OIDC_TOKEN_URL"))
+	oidcUser := strings.TrimSpace(os.Getenv("OIDC_USERINFO_URL"))
+	if oidcID != "" && oidcSec != "" && oidcAuth != "" && oidcToken != "" && oidcUser != "" {
+		rawScopes := firstNonEmpty(os.Getenv("OIDC_SCOPES"), "openid email profile")
+		providers["oidc"] = OAuthProviderConfig{
+			ID:           "oidc",
+			Name:         firstNonEmpty(os.Getenv("OIDC_DISPLAY_NAME"), "SSO"),
+			ClientID:     oidcID,
+			ClientSecret: oidcSec,
+			AuthURL:      oidcAuth,
+			TokenURL:     oidcToken,
+			UserInfoURL:  oidcUser,
+			Scopes:       strings.Fields(rawScopes),
+		}
+	}
+
+	return providers
 }
 
 // buildPostgresURLFromEnv construye una URL PostgreSQL escapando de forma segura

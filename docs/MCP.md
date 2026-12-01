@@ -1,32 +1,52 @@
-# Servidor MCP de Misiva (v0.2)
+# Servidor MCP de Misiva (v0.3 · OAuth 2.1 Nativo)
 
-Misiva integra un servidor **Model Context Protocol (MCP)** completo para que asistentes de IA (Claude Desktop, Claude Code, Cursor, Windsurf, VS Code Copilot, Codex, MCP Inspector, etc.) puedan diseñar, editar bloque por bloque, importar, auditar compatibilidad y exportar correos HTML profesionales sobre la cuenta del usuario.
+Misiva integra un servidor **Model Context Protocol (MCP)** completo con **OAuth 2.1 + PKCE S256 nativo en Go** para que asistentes de IA (Claude Desktop, Claude Code, Cursor, Windsurf, VS Code Copilot, ChatGPT MCP, MCP Inspector, etc.) se conecten en un clic desde el navegador o mediante tokens personales sobre la cuenta del usuario.
 
 ---
 
-## 1. Mejoras Principales en MCP v0.2
+## 1. Arquitectura de Autenticación MCP (OAuth 2.1 + Tokens Personales)
 
-1. **Integración directa con el Backend en Go**: Autenticación mediante tokens personales `misiva_mcp_...` validados contra `/api/v1/mcp/verify`, aislando los proyectos por usuario.
-2. **Permisos Granulares (`scopes`) por Token**:
-   - `projects:read`: Listar, leer y renderizar/auditar mailings.
-   - `projects:write`: Crear mailings, editar ajustes, bloques, variables e importar HTML.
-   - `projects:delete`: Eliminar proyectos (desactivado por defecto al crear un token para evitar borrados accidentales).
-   - `assets:read`: Consultar la biblioteca de imágenes subidas por el usuario.
-3. **Edición Granular Inteligente**: Ya no es necesario que el modelo reenvíe todo el árbol `EmailDoc` en cada cambio. Con `add_block`, `update_block`, `move_block`, `remove_block`, `update_settings` y `set_variables`, Misiva rellena valores por defecto automáticamente y devuelve errores diagnósticos exactos por ruta si falta una propiedad.
-4. **Doble Transporte**:
-   - **Streamable HTTP (`/mcp`)** con soporte CORS y `OPTIONS` para clientes remotos o basados en web.
-   - **STDIO (`npm run mcp:stdio`)** nativo sobre Node.js para clientes locales de escritorio.
-5. **Recursos (`misiva://`) y Prompts Guiados**: Catálogos en vivo de bloques, plataformas ESP, reglas de entregabilidad y plantillas de trabajo para campañas y pruebas A/B.
+El endpoint `/mcp` soporta **dos modos complementarios** validados contra el motor en Go (`/backend`):
+
+1. **OAuth 2.1 Automático con PKCE `S256` (Estándar oficial MCP)**:
+   - Cuando un cliente MCP intenta conectarse a `/mcp` sin credenciales, recibe `401 Unauthorized` con `WWW-Authenticate: Bearer resource_metadata="<origen>/.well-known/oauth-protected-resource/mcp"`.
+   - El cliente descubre automáticamente los metadatos **RFC 9728** (`/.well-known/oauth-protected-resource/mcp`) y **RFC 8414** (`/.well-known/oauth-authorization-server`).
+   - Se registra dinámicamente mediante **RFC 7591** (`POST /api/oauth/register`).
+   - Abre el navegador en `/oauth/authorize`, donde el usuario inicia sesión (correo/contraseña, **Google**, **GitHub** o **SSO OIDC**), elige qué permisos (`scopes`) conceder y pulsa **Autorizar acceso**.
+   - El cliente canjea el código de un solo uso con `code_verifier` PKCE `S256` en `POST /api/oauth/token` y recibe un `access_token` (`misiva_mcp_...`, 1 h) + `refresh_token` rotativo (`misiva_rt_...`, 30 días).
+   - El usuario puede ver y revocar cualquier cliente OAuth autorizado desde **Cuenta → Acceso MCP** (o el propio cliente mediante **RFC 7009** `POST /api/oauth/revoke`).
+
+2. **Tokens Personales MCP (`misiva_mcp_...`)**:
+   - Ideales para automatizaciones, CI/CD, transporte local `stdio` o clientes que prefieren `Authorization: Bearer <TOKEN>` estático.
 
 ---
 
 ## 2. Cómo Conectar un Cliente MCP
 
-### Opción A: Transporte Streamable HTTP (Recomendado)
+### Opción A: Conexión Automática OAuth 2.1 (Sin copiar tokens — Recomendado)
 
-1. Inicie Misiva con el backend en Go (`npm run dev:full` o `docker compose up -d`).
-2. Inicie sesión en `http://localhost:3000`, haga clic en el ícono de **Cuenta** (arriba a la derecha) → pestaña **Acceso MCP**.
-3. Elija los permisos deseados, pulse **Crear** y copie el token `misiva_mcp_...` (o pulse **Copiar JSON** directamente desde el modal).
+Solo necesita la URL pública o local de su instancia (`https://misiva.ejemplo.com/mcp` o `http://localhost:3000/mcp`):
+
+- **Claude Code CLI**:
+  ```bash
+  claude mcp add --transport http misiva https://misiva.ejemplo.com/mcp
+  ```
+- **Cursor / VS Code / Windsurf / MCP Inspector**:
+  ```json
+  {
+    "mcpServers": {
+      "misiva": {
+        "url": "https://misiva.ejemplo.com/mcp"
+      }
+    }
+  }
+  ```
+  Al conectar por primera vez se abrirá `/oauth/authorize` en su navegador para aprobar los permisos.
+
+### Opción B: Streamable HTTP con Token Personal Manual
+
+1. Entre a Misiva → **Cuenta** → **Acceso MCP**, elija los permisos y pulse **+ Token**.
+2. Configure su cliente con el encabezado `Authorization`:
 
 ```json
 {
@@ -41,9 +61,7 @@ Misiva integra un servidor **Model Context Protocol (MCP)** completo para que as
 }
 ```
 
-### Opción B: Transporte Local STDIO (Claude Desktop / Cursor / CLI)
-
-Conectado a su cuenta en el backend Go:
+### Opción C: Transporte Local STDIO
 
 ```json
 {
@@ -60,11 +78,21 @@ Conectado a su cuenta en el backend Go:
 }
 ```
 
-> **Modo local sin cuentas**: Si omite `GO_BACKEND_URL` y `DATABASE_URL`, `scripts/mcp-stdio.mjs` trabajará directamente sobre `./storage/projects/*.json`.
+---
+
+## 3. Permisos Granulares (`scopes`)
+
+| Scope | Descripción | Por defecto |
+| --- | --- | --- |
+| `projects:read` | Listar, leer y renderizar/auditar mailings. | Sí |
+| `projects:write` | Crear mailings, editar ajustes, bloques, variables e importar HTML. | Sí |
+| `projects:delete` | Eliminar proyectos permanentemente. | No |
+| `assets:read` | Consultar la biblioteca multimedia del usuario. | Sí |
+| `assets:write` | Registrar o eliminar recursos multimedia. | No |
 
 ---
 
-## 3. Catálogo de las 18 Herramientas MCP
+## 4. Catálogo de las 18 Herramientas MCP
 
 ### Descubrimiento y Catálogos (`readOnly`)
 | Herramienta | Scope | Descripción |
@@ -81,7 +109,7 @@ Conectado a su cuenta en el backend Go:
 | `get_project` | `projects:read` | Obtiene el proyecto completo o un árbol ligero de bloques (`summaryOnly: true`). |
 | `create_mailing` | `projects:write` | Crea un proyecto desde plantilla aplicando `subject`, `preheader`, `brandColor` y `publicBaseUrl`. |
 | `duplicate_project` | `projects:write` | Clona un mailing regenerando IDs de bloques para variantes A/B o envíos periódicos. |
-| `delete_project` | `projects:delete` | Elimina un proyecto (solo si el token fue creado con `projects:delete`). |
+| `delete_project` | `projects:delete` | Elimina un proyecto (solo si el token o autorización OAuth incluye `projects:delete`). |
 | `save_project` | `projects:write` | Guarda el `EmailDoc` completo con control optimista (`expectedUpdatedAt`) y diagnóstico detallado de errores. |
 
 ### Edición Granular por Bloques, Ajustes, Variables e Importación
@@ -102,20 +130,7 @@ Conectado a su cuenta en el backend Go:
 
 ---
 
-## 4. Recursos MCP (`misiva://`)
+## 5. Recursos MCP (`misiva://`) y Prompts
 
-| URI | Tipo | Contenido |
-| --- | --- | --- |
-| `misiva://catalog/platforms` | Estático (`application/json`) | Especificación de sintaxis de las 14 plataformas de envío. |
-| `misiva://catalog/blocks` | Estático (`application/json`) | Esquema por defecto de los 11 bloques del editor. |
-| `misiva://guidelines/email-deliverability` | Estático (`text/markdown`) | Reglas técnicas de entregabilidad, Gmail (<102 KB), Outlook VML y accesibilidad. |
-| `misiva://projects/{id}` | Dinámico (`application/json`) | Documento JSON completo del proyecto con autocompletado y listado dinámico. |
-| `misiva://projects/{id}/html` | Dinámico (`text/html`) | Código HTML compilado listo para previsualizar. |
-
----
-
-## 5. Prompts MCP Integrados
-
-- `design_campaign`: Flujo guiado de principio a fin para diseñar una campaña según objetivo, audiencia, plataforma de envío y color de marca.
-- `audit_deliverability`: Revisa y corrige automáticamente problemas de peso, imágenes sin `alt`, contraste, variables no declaradas o ausencia de enlace de baja en un proyecto existente.
-- `ab_test_variants`: Clona un proyecto y construye una Variante B optimizada para pruebas de conversión.
+- `misiva://catalog/platforms`, `misiva://catalog/blocks`, `misiva://guidelines/email-deliverability`, `misiva://projects/{id}` y `misiva://projects/{id}/html`.
+- Prompts integrados: `design_campaign`, `audit_deliverability` y `ab_test_variants`.

@@ -1,13 +1,15 @@
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { createMisivaMcpServer } from "@/lib/mcp/server";
-import { configuredAppOrigins, sameSecret, userFromApiToken } from "@/lib/server/auth";
+import { configuredAppOrigins, resolvePublicOrigin, sameSecret, userFromApiToken } from "@/lib/server/auth";
 import { databaseEnabled } from "@/lib/server/db";
 import { goBackendEnabled, verifyGoMcpToken } from "@/lib/server/go-backend";
 
 const normalizeOrigin = (value: string | undefined | null) => (value ?? "").trim().replace(/\/+$/, "");
 
-function allowedOriginsSet() {
-  const items = (process.env.MISIVA_MCP_ALLOWED_ORIGINS ?? "")
+function explicitAllowedOrigins(): Set<string> | null {
+  const raw = (process.env.MISIVA_MCP_ALLOWED_ORIGINS ?? "").trim();
+  if (!raw) return null;
+  const items = raw
     .split(",")
     .map((item) => normalizeOrigin(item))
     .filter(Boolean);
@@ -20,8 +22,25 @@ function allowedOriginsSet() {
 function isOriginAllowed(request: Request, rawOrigin: string | null): boolean {
   if (!rawOrigin) return true;
   const origin = normalizeOrigin(rawOrigin);
-  const allowed = allowedOriginsSet();
-  if (allowed.has("*") || allowed.has(origin.toLowerCase())) return true;
+  const explicit = explicitAllowedOrigins();
+  if (explicit) {
+    if (explicit.has("*") || explicit.has(origin.toLowerCase())) return true;
+  } else if (goBackendEnabled()) {
+    // Cuando OAuth 2.1 / Bearer está activo en Go, /mcp no usa cookies ambientales,
+    // por lo que clientes MCP web (Claude.ai, ChatGPT, MCP Inspector) pueden conectarse vía Bearer + PKCE.
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol === "https:" || parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  for (const appOrigin of configuredAppOrigins()) {
+    if (appOrigin.toLowerCase() === origin.toLowerCase()) return true;
+  }
   if (origin.toLowerCase() === normalizeOrigin(new URL(request.url).origin).toLowerCase()) return true;
 
   const proto = (request.headers.get("x-forwarded-proto") ?? "").split(",")[0].trim();
@@ -39,7 +58,7 @@ function corsHeaders(request: Request): Record<string, string> {
     "Access-Control-Allow-Origin": normalizeOrigin(origin),
     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID",
-    "Access-Control-Expose-Headers": "MCP-Protocol-Version, Mcp-Session-Id",
+    "Access-Control-Expose-Headers": "WWW-Authenticate, MCP-Protocol-Version, Mcp-Session-Id",
     Vary: "Origin",
   };
 }
@@ -49,6 +68,15 @@ function withHeaders(response: Response, extra: Record<string, string>): Respons
   const headers = new Headers(response.headers);
   for (const [k, v] of Object.entries(extra)) headers.set(k, v);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+function buildWwwAuthenticateChallenge(request: Request): string {
+  if (!goBackendEnabled()) {
+    return "Bearer";
+  }
+  const publicOrigin = resolvePublicOrigin(request);
+  const resourceMetadataUrl = `${publicOrigin}/.well-known/oauth-protected-resource/mcp`;
+  return `Bearer resource_metadata="${resourceMetadataUrl}", scope="projects:read projects:write assets:read"`;
 }
 
 export async function OPTIONS(request: Request) {
@@ -68,17 +96,22 @@ async function mcp(request: Request) {
   // Si un usuario abre /mcp desde el navegador para verificar que el endpoint existe:
   const accept = request.headers.get("accept") ?? "";
   if (request.method === "GET" && !received && accept.includes("text/html") && !accept.includes("text/event-stream")) {
+    const publicOrigin = resolvePublicOrigin(request);
     return Response.json({
       service: "misiva-mcp",
-      version: "0.2.0",
+      version: "0.3.0",
       transport: "Streamable HTTP",
       status: "ready",
-      authBackend: goBackendEnabled() ? "go" : databaseEnabled() ? "postgres" : "local-token",
-      usage: "Conecte su cliente MCP con POST /mcp y el encabezado 'Authorization: Bearer <TOKEN_MCP>'.",
+      authBackend: goBackendEnabled() ? "go-oauth-2.1" : databaseEnabled() ? "postgres" : "local-token",
+      oauthProtectedResource: goBackendEnabled() ? `${publicOrigin}/.well-known/oauth-protected-resource/mcp` : undefined,
+      oauthAuthorizationServer: goBackendEnabled() ? `${publicOrigin}/.well-known/oauth-authorization-server` : undefined,
+      usage: "Conecte su cliente MCP mediante OAuth 2.1 automático (PKCE S256) o envíe 'Authorization: Bearer <TOKEN_MCP>'.",
     }, { headers: { "Cache-Control": "no-store", ...cors } });
   }
 
   let userId: string | undefined;
+  let clientId: string | undefined;
+  let expiresAtEpoch: number | undefined;
   let scopes: string[] = ["projects:read", "projects:write", "assets:read"];
   let authenticated = false;
   let goBearer: string | undefined;
@@ -88,6 +121,11 @@ async function mcp(request: Request) {
     if (verified) {
       authenticated = true;
       userId = verified.user.id;
+      clientId = verified.clientId || verified.user.id;
+      if (verified.expiresAt) {
+        const ts = Math.floor(new Date(verified.expiresAt).getTime() / 1000);
+        if (Number.isFinite(ts)) expiresAtEpoch = ts;
+      }
       scopes = verified.scopes;
       goBearer = received;
     }
@@ -96,6 +134,7 @@ async function mcp(request: Request) {
     if (verified) {
       authenticated = true;
       userId = verified.user.id;
+      clientId = verified.user.id;
       scopes = verified.scopes;
     }
   } else {
@@ -108,8 +147,17 @@ async function mcp(request: Request) {
 
   if (!authenticated) {
     return Response.json(
-      { error: "No autorizado. Envíe un token MCP válido en 'Authorization: Bearer <token>'." },
-      { status: 401, headers: { "WWW-Authenticate": "Bearer", ...cors } },
+      {
+        error: "unauthorized",
+        error_description: "Autentíquese mediante OAuth 2.1 o envíe un token MCP válido en 'Authorization: Bearer <token>'.",
+      },
+      {
+        status: 401,
+        headers: {
+          "WWW-Authenticate": buildWwwAuthenticateChallenge(request),
+          ...cors,
+        },
+      },
     );
   }
 
@@ -126,8 +174,9 @@ async function mcp(request: Request) {
   const response = await handler.fetch(request, {
     authInfo: {
       token: received,
-      clientId: userId ?? "misiva-mcp-local",
+      clientId: clientId ?? userId ?? "misiva-mcp-local",
       scopes,
+      ...(expiresAtEpoch !== undefined ? { expiresAt: expiresAtEpoch } : {}),
     },
   });
 

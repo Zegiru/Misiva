@@ -8,16 +8,8 @@
 #      gracias a `SERVICE_URL_MISIVA_3000` (sin mapear `ports:` al host).
 #   2. Contraseña aleatoria persistente de 64 caracteres para PostgreSQL y Go
 #      gracias a `${SERVICE_PASSWORD_64_POSTGRES}`.
-#
-# Redes: todos los servicios usan la red por defecto del proyecto (Coolify añade
-# además su red <uuid>). PostgreSQL no publica puertos, así que solo es accesible
-# desde los contenedores de este recurso. No se usan redes `internal` propias
-# porque Coolify reescribe las redes y eso rompía la resolución de nombres.
-#
-# IMPORTANTE: PostgreSQL solo aplica POSTGRES_PASSWORD la PRIMERA vez que crea el
-# volumen. Si el volumen `postgres-data` se creó con otra contraseña, backend-go
-# registrará "password authentication failed". Si aún no hay datos, borre ese
-# volumen en Coolify (Resource -> Storages) y vuelva a desplegar.
+#   3. Secreto criptográfico persistente de 64 caracteres para firmar estados OAuth
+#      gracias a `${SERVICE_PASSWORD_64_OAUTHSTATE}`.
 # =============================================================================
 
 x-logging: &default-logging
@@ -42,8 +34,6 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      # pg_isready por TCP local: no depende de DNS, contraseña ni escapes `$$`.
-      # TCP (no socket) evita dar por sano al servidor temporal de initdb.
       test:
         - CMD
         - pg_isready
@@ -79,17 +69,29 @@ services:
       GO_HOST: "0.0.0.0"
       GO_PORT: "8080"
       DB_DRIVER: "postgres"
-      # La URL se construye a partir de estas variables (la contraseña se escapa).
       POSTGRES_HOST: "postgres"
       POSTGRES_PORT: "5432"
       POSTGRES_DB: "${POSTGRES_DB:-misiva}"
       POSTGRES_USER: "${POSTGRES_USER:-misiva}"
       POSTGRES_PASSWORD: "${SERVICE_PASSWORD_64_POSTGRES}"
       POSTGRES_SSLMODE: "disable"
-      # Espera máxima (segundos) a que PostgreSQL acepte conexiones al arrancar.
       DB_CONNECT_TIMEOUT: "90"
       COOLIFY_PUBLIC_URL: "${SERVICE_URL_MISIVA_3000}"
       SESSION_DAYS: "${SESSION_DAYS:-30}"
+      OAUTH_STATE_SECRET: "${SERVICE_PASSWORD_64_OAUTHSTATE}"
+      OAUTH_ACCESS_TOKEN_TTL_SECONDS: "${OAUTH_ACCESS_TOKEN_TTL_SECONDS:-3600}"
+      OAUTH_REFRESH_TOKEN_DAYS: "${OAUTH_REFRESH_TOKEN_DAYS:-30}"
+      GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID:-}"
+      GOOGLE_CLIENT_SECRET: "${GOOGLE_CLIENT_SECRET:-}"
+      GITHUB_CLIENT_ID: "${GITHUB_CLIENT_ID:-}"
+      GITHUB_CLIENT_SECRET: "${GITHUB_CLIENT_SECRET:-}"
+      OIDC_DISPLAY_NAME: "${OIDC_DISPLAY_NAME:-SSO}"
+      OIDC_CLIENT_ID: "${OIDC_CLIENT_ID:-}"
+      OIDC_CLIENT_SECRET: "${OIDC_CLIENT_SECRET:-}"
+      OIDC_AUTH_URL: "${OIDC_AUTH_URL:-}"
+      OIDC_TOKEN_URL: "${OIDC_TOKEN_URL:-}"
+      OIDC_USERINFO_URL: "${OIDC_USERINFO_URL:-}"
+      OIDC_SCOPES: "${OIDC_SCOPES:-openid email profile}"
       TZ: "${TZ:-UTC}"
     depends_on:
       postgres:
@@ -99,7 +101,6 @@ services:
       interval: 5s
       timeout: 5s
       retries: 6
-      # Cubre los reintentos de conexión a la base de datos (DB_CONNECT_TIMEOUT).
       start_period: 100s
     logging: *default-logging
 

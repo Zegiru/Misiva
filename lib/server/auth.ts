@@ -22,6 +22,7 @@ export type ApiTokenInfo = {
   id: string;
   name: string;
   prefix: string;
+  clientId?: string;
   scopes?: string[];
   createdAt: string;
   lastUsedAt: string | null;
@@ -46,6 +47,15 @@ export function configuredAppOrigins(): string[] {
     .split(",")
     .map((item) => normalizeOrigin(item))
     .filter(Boolean);
+}
+
+export function resolvePublicOrigin(request: Request): string {
+  const configured = configuredAppOrigins();
+  if (configured.length > 0) return configured[0];
+  const proto = firstHeaderValue(request.headers.get("x-forwarded-proto"));
+  const host = firstHeaderValue(request.headers.get("x-forwarded-host")) || firstHeaderValue(request.headers.get("host"));
+  if (proto && host) return `${proto}://${host}`.replace(/\/+$/, "");
+  return normalizeOrigin(new URL(request.url).origin);
 }
 
 export function authRequired() {

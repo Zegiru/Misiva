@@ -22,9 +22,6 @@ services:
     networks:
       - db_net
     healthcheck:
-      # pg_isready por TCP local (127.0.0.1): no depende del DNS interno ni de la
-      # contraseña. Usar TCP en vez del socket evita marcar "healthy" al servidor
-      # temporal de initdb, que solo escucha por socket Unix al inicializar.
       test:
         - CMD
         - pg_isready
@@ -80,6 +77,20 @@ services:
       CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:-${APP_ORIGIN:-http://localhost:3000}}"
       SESSION_DAYS: "${SESSION_DAYS:-30}"
       COOKIE_SECURE: "${COOKIE_SECURE:-}"
+      OAUTH_STATE_SECRET: "${OAUTH_STATE_SECRET:-${SERVICE_PASSWORD_64_OAUTHSTATE:-}}"
+      OAUTH_ACCESS_TOKEN_TTL_SECONDS: "${OAUTH_ACCESS_TOKEN_TTL_SECONDS:-3600}"
+      OAUTH_REFRESH_TOKEN_DAYS: "${OAUTH_REFRESH_TOKEN_DAYS:-30}"
+      GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID:-}"
+      GOOGLE_CLIENT_SECRET: "${GOOGLE_CLIENT_SECRET:-}"
+      GITHUB_CLIENT_ID: "${GITHUB_CLIENT_ID:-}"
+      GITHUB_CLIENT_SECRET: "${GITHUB_CLIENT_SECRET:-}"
+      OIDC_DISPLAY_NAME: "${OIDC_DISPLAY_NAME:-SSO}"
+      OIDC_CLIENT_ID: "${OIDC_CLIENT_ID:-}"
+      OIDC_CLIENT_SECRET: "${OIDC_CLIENT_SECRET:-}"
+      OIDC_AUTH_URL: "${OIDC_AUTH_URL:-}"
+      OIDC_TOKEN_URL: "${OIDC_TOKEN_URL:-}"
+      OIDC_USERINFO_URL: "${OIDC_USERINFO_URL:-}"
+      OIDC_SCOPES: "${OIDC_SCOPES:-openid email profile}"
       TZ: "${TZ:-UTC}"
     depends_on:
       postgres:
@@ -87,6 +98,7 @@ services:
     networks:
       - db_net
       - api_net
+      - web_net
     healthcheck:
       test: ["CMD", "/app/misiva-backend", "-healthcheck"]
       interval: 10s

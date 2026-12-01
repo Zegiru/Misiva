@@ -120,6 +120,7 @@ func (s *SQLStore) migrate(ctx context.Context) error {
 				name TEXT NOT NULL,
 				token_prefix TEXT NOT NULL,
 				token_hash TEXT NOT NULL UNIQUE,
+				client_id TEXT NOT NULL DEFAULT '',
 				scopes TEXT NOT NULL,
 				created_at TEXT NOT NULL,
 				last_used_at TEXT,
@@ -165,7 +166,7 @@ func (s *SQLStore) migrate(ctx context.Context) error {
 				return err
 			}
 		}
-		return nil
+		return s.migrateOAuth(ctx)
 	}
 
 	// PostgreSQL: 100% compatible con el esquema previo de Misiva + columnas extendidas.
@@ -203,6 +204,7 @@ func (s *SQLStore) migrate(ctx context.Context) error {
 			name VARCHAR(80) NOT NULL,
 			token_prefix VARCHAR(24) NOT NULL,
 			token_hash CHAR(64) NOT NULL UNIQUE,
+			client_id VARCHAR(120) NOT NULL DEFAULT '',
 			scopes TEXT[] NOT NULL DEFAULT ARRAY['projects:read', 'projects:write']::TEXT[],
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			last_used_at TIMESTAMPTZ,
@@ -249,7 +251,7 @@ func (s *SQLStore) migrate(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	return s.migrateOAuth(ctx)
 }
 
 // rebind convierte marcadores "?" a "$1, $2..." cuando el driver es PostgreSQL.
@@ -829,7 +831,7 @@ func (s *SQLStore) CreateAPIToken(ctx context.Context, userID, name, prefix, tok
 
 func (s *SQLStore) ListAPITokens(ctx context.Context, userID string) ([]APITokenInfo, error) {
 	rows, err := s.db.QueryContext(ctx, s.rebind(`
-		SELECT id, name, token_prefix, scopes, created_at, last_used_at, expires_at
+		SELECT id, name, token_prefix, client_id, scopes, created_at, last_used_at, expires_at
 		FROM api_tokens
 		WHERE user_id = ? AND revoked_at IS NULL
 		ORDER BY created_at DESC
@@ -842,10 +844,12 @@ func (s *SQLStore) ListAPITokens(ctx context.Context, userID string) ([]APIToken
 	out := make([]APITokenInfo, 0)
 	for rows.Next() {
 		var item APITokenInfo
+		var clientID sql.NullString
 		var scopesRaw, createdRaw, lastUsedRaw, expiresRaw any
-		if err := rows.Scan(&item.ID, &item.Name, &item.Prefix, &scopesRaw, &createdRaw, &lastUsedRaw, &expiresRaw); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &item.Prefix, &clientID, &scopesRaw, &createdRaw, &lastUsedRaw, &expiresRaw); err != nil {
 			return nil, err
 		}
+		item.ClientID = clientID.String
 		item.Scopes = decodeScopes(scopesRaw)
 		item.CreatedAt = parseTime(createdRaw)
 		item.LastUsedAt = parseOptTime(lastUsedRaw)
@@ -866,13 +870,20 @@ func (s *SQLStore) RevokeAPIToken(ctx context.Context, userID, tokenID string) (
 		return false, err
 	}
 	n, _ := res.RowsAffected()
+	if n == 1 {
+		_, _ = s.db.ExecContext(
+			ctx,
+			s.rebind(`UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE access_token_id = ? AND user_id = ? AND revoked_at IS NULL`),
+			s.timeArg(now), tokenID, userID,
+		)
+	}
 	return n == 1, nil
 }
 
 func (s *SQLStore) VerifyAPITokenHash(ctx context.Context, tokenHash string) (VerifiedAPIToken, error) {
 	row := s.db.QueryRowContext(ctx, s.rebind(`
 		SELECT
-			t.id, t.scopes, t.last_used_at, t.expires_at,
+			t.id, t.client_id, t.scopes, t.last_used_at, t.expires_at,
 			u.id, u.name, u.email, u.company, u.role, u.active, u.created_at, u.updated_at
 		FROM api_tokens t
 		JOIN users u ON u.id = t.user_id
@@ -880,10 +891,10 @@ func (s *SQLStore) VerifyAPITokenHash(ctx context.Context, tokenHash string) (Ve
 	`), tokenHash)
 
 	var v VerifiedAPIToken
-	var company sql.NullString
+	var clientID, company sql.NullString
 	var scopesRaw, lastUsedRaw, expiresRaw, activeRaw, uCreated, uUpdated any
 	if err := row.Scan(
-		&v.TokenID, &scopesRaw, &lastUsedRaw, &expiresRaw,
+		&v.TokenID, &clientID, &scopesRaw, &lastUsedRaw, &expiresRaw,
 		&v.User.ID, &v.User.Name, &v.User.Email, &company, &v.User.Role, &activeRaw, &uCreated, &uUpdated,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -891,6 +902,7 @@ func (s *SQLStore) VerifyAPITokenHash(ctx context.Context, tokenHash string) (Ve
 		}
 		return VerifiedAPIToken{}, err
 	}
+	v.ClientID = clientID.String
 	v.User.Company = company.String
 	v.User.Active = parseBool(activeRaw)
 	v.User.CreatedAt = parseTime(uCreated)
